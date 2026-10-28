@@ -758,3 +758,134 @@ def test_manual_publish_builds_revision_from_git_head(tmp_path: Path) -> None:
         repeated = client.post(f"/admin/services/{service['id']}/revisions")
         assert repeated.status_code == 201
         assert repeated.json()["id"] == body["id"]
+
+
+def test_http_extended_types_reach_hook_as_python_objects(tmp_path: Path) -> None:
+    import base64
+    import pyarrow as pa
+
+    from pyscripts.interface_metadata import LocalArtifactInterfaceInspector
+    from pyscripts.runtime.loader import EndpointDefinition, VersionedRuntime
+
+    artifact = tmp_path / "extended.zip"
+    with zipfile.ZipFile(artifact, "w") as archive:
+        archive.writestr("pyproject.toml", '''
+[project]
+name = "extended"
+version = "1.0.0"
+requires-python = ">=3.12,<3.13"
+[tool.pyscript]
+spec_version = 2
+runtime = "py312-test"
+module = "service"
+''')
+        archive.writestr("service.py", '''
+from datetime import date, datetime, timedelta
+from typing import TypedDict
+import pyarrow as pa
+from sc_hook import ArrowTable, Bool, Bytes, Date, Datetime, DatetimeTz, IOType, hook
+
+class Row(TypedDict):
+    blob: Bytes
+    day: Date
+    time: Datetime
+    zoned: DatetimeTz
+    table: ArrowTable
+
+@hook(io_types=[IOType.Rest])
+async def echo(rows: list[Row], invalid_result: Bool) -> list[Row]:
+    row = rows[0]
+    assert row["blob"] == b"\\x00\\xff"
+    assert type(row["day"]) is date and row["day"] == date(2024, 2, 29)
+    assert type(row["time"]) is datetime and row["time"].tzinfo is None
+    assert row["time"] == datetime.fromtimestamp(1720000000.123)
+    assert type(row["zoned"]) is datetime
+    assert row["zoned"].utcoffset() == timedelta(hours=8)
+    assert isinstance(row["table"], pa.Table)
+    assert row["table"].to_pydict() == {"value": [1, None, 3]}
+    print("all five Python types received")
+    if invalid_result:
+        row["blob"] = "private-invalid-result"
+    return rows
+''')
+    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    app = create_app(
+        Settings(
+            database_url=SecretStr(f"sqlite+aiosqlite:///{tmp_path / 'extended.db'}"),
+            grpc_enabled=False, ray_use_label_selector=False,
+            require_registered_runtime_profiles=False,
+        ),
+        interface_inspector=LocalArtifactInterfaceInspector(),
+    )
+    runtime = VersionedRuntime(tmp_path / "runtime")
+    executions = []
+
+    class LocalScheduler:
+        async def execute(self, target, request_id, params):
+            executions.append(request_id)
+            return await runtime.execute(
+                target.service_name, target.revision, target.endpoint_id,
+                {"request_id": str(request_id)}, params,
+                artifact_uri=target.artifact_uri, artifact_digest=target.artifact_digest,
+                endpoints=[EndpointDefinition.from_manifest(item) for item in target.endpoint_manifest],
+                capture=True,
+            )
+
+    table = pa.table({"value": [1, None, 3]})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, table.schema) as writer:
+        writer.write_table(table)
+    row = {
+        "blob": "AP8=", "day": {"year": 2024, "month": 2, "day": 29},
+        "time": 1720000000123,
+        "zoned": {"timestamp": 1720000000123, "offset_minutes": 480},
+        "table": base64.b64encode(sink.getvalue().to_pybytes()).decode("ascii"),
+    }
+    with TestClient(app) as client:
+        login_admin(client)
+        service = client.post("/admin/services", json={
+            "name": "extended", "git_url": "https://example.invalid/extended.git",
+        }).json()
+        published = client.post(f"/admin/services/{service['id']}/revisions/import", json={
+            "revision": "extended-rev", "artifact_uri": artifact.as_uri(), "artifact_digest": digest,
+        })
+        assert published.status_code == 201, published.text
+        token = client.post("/admin/api-tokens", json={"name": "extended"}).json()["token"]
+        headers = {"Authorization": f"Bearer {token}"}
+        app.state.profile_scheduler = LocalScheduler()
+        path = "/v1/services/extended/echo"
+
+        for name, bad in (
+            ("blob", "private-invalid-base64!"),
+            ("day", {"year": 2023, "month": 2, "day": 29}),
+            ("time", 2**63 - 1),
+            ("zoned", {"timestamp": 0, "offset_minutes": 1440}),
+            ("table", "c2VjcmV0"),
+        ):
+            rejected = client.post(path, json={
+                "rows": [{**row, name: bad}], "invalid_result": False,
+            }, headers=headers)
+            assert rejected.status_code == 422, rejected.text
+            assert rejected.json()["detail"][0]["loc"][:4] == ["body", "rows", 0, name]
+            assert "private-invalid" not in rejected.text
+        assert executions == []
+        assert client.get("/admin/invocations").json() == []
+
+        success = client.post(path, json={"rows": [row], "invalid_result": False}, headers=headers)
+        assert success.status_code == 200, success.text
+        result = success.json()
+        assert result["status"] == "SUCCEEDED", result
+        assert result["result"] == [row]
+        assert result["logs"][0]["content"] == "all five Python types received\n"
+
+        failed = client.post(path, json={"rows": [row], "invalid_result": True}, headers=headers)
+        assert failed.status_code == 200, failed.text
+        failure = failed.json()
+        assert failure["status"] == "FAILED"
+        assert failure["result"] is None
+        assert "result.0.blob" in failure["error"]
+        assert "private-invalid-result" not in failure["error"]
+        assert failure["logs"][0]["content"] == "all five Python types received\n"
+        records = {item["id"]: item for item in client.get("/admin/invocations").json()}
+        assert records[result["request_id"]]["status"] == "SUCCEEDED"
+        assert records[failure["request_id"]]["status"] == "FAILED"

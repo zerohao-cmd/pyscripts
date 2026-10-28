@@ -28,7 +28,7 @@ from pyscripts.auth import AdminAuth, hash_admin_password, verify_admin_password
 from pyscripts.config import Settings, get_settings
 from pyscripts.contracts import ProtoContractPublisher
 from pyscripts.contracts.builder import ContractBuildError
-from pyscripts.contracts.validation import ContractValidationError, validate_value
+from pyscripts.contracts.validation import ContractValidationError, decode_value, encode_value
 from pyscripts.db import (
     create_engine,
     create_schema,
@@ -1904,7 +1904,7 @@ def create_app(
                     )
                 )
                 try:
-                    validate_value(params, endpoint.request_schema)
+                    params = decode_value(params, endpoint.request_schema)
                 except ContractValidationError as error:
                     raise HTTPException(status_code=422, detail=error.detail()) from error
                 invocation = await repository.begin_invocation(
@@ -1963,7 +1963,9 @@ def create_app(
         )
         if outcome.succeeded:
             try:
-                validate_value(outcome.value, endpoint.response_schema, ("result",))
+                outcome = replace(
+                    outcome, value=encode_value(outcome.value, endpoint.response_schema)
+                )
             except ContractValidationError as error:
                 outcome = replace(
                     outcome, succeeded=False, value=None,

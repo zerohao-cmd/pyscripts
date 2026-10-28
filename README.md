@@ -190,6 +190,13 @@ def add(x: Int64, y: Int64) -> Int64:
     return x + y
 ```
 
+REST also converts `Bytes`, `Date`, `Datetime`, `DatetimeTz`, and `ArrowTable`
+to the same Python objects used by generated gRPC endpoints, including nested
+structures and lists. Bytes and Arrow IPC streams use Base64 strings; dates use
+year/month/day objects; datetimes use millisecond timestamps, with an explicit
+minute offset for `DatetimeTz`. Responses use the same JSON formats. See the
+[REST JSON type contract](./pyproject_interface.md#rest-json-扩展类型) for examples.
+
 `pyproject.toml` defines the Hook module list, a logical Runtime Label reference,
 and the project's Python/dependency constraints. Hook modules define the
 interface through decorators and type annotations. Service registration stores

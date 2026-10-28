@@ -13,6 +13,7 @@ from google.protobuf import (
 )
 from google.protobuf.message import DecodeError, Message
 
+from pyscripts.contracts.temporal import datetime_from_milliseconds, datetime_to_milliseconds
 
 class ProtobufContractError(RuntimeError):
     pass
@@ -124,11 +125,9 @@ def _message_value(value: Any, schema: Mapping[str, Any]) -> Any:
         import datetime
 
         timezone = datetime.timezone(datetime.timedelta(minutes=value.offset_minutes))
-        return datetime.datetime.fromtimestamp(value.timestamp / 1000, timezone)
+        return datetime_from_milliseconds(value.timestamp, timezone)
     if schema_type == "Datetime":
-        import datetime
-
-        return datetime.datetime.fromtimestamp(value / 1000)
+        return datetime_from_milliseconds(value)
     if schema_type == "ArrowTable":
         pyarrow = _pyarrow()
         try:
@@ -162,7 +161,7 @@ def _python_value(value: Any, schema: Mapping[str, Any]) -> Any:
 
         if not isinstance(value, datetime.datetime):
             return value
-        timestamp = int(value.timestamp() * 1000)
+        timestamp = datetime_to_milliseconds(value)
         if schema_type == "Datetime":
             return timestamp
         offset = value.utcoffset() or datetime.timedelta()

@@ -84,11 +84,56 @@ Hook 包提供与 Proto 对齐的显式类型：
 ```text
 Float, Double, Int32, Int64, Uint32, Uint64,
 Sint32, Sint64, Fixed32, Fixed64, Sfixed32, Sfixed64,
-Bool, String, Bytes, Date, Datetime, DatetimeTz, Int, Bigint
+Bool, String, Bytes, Date, Datetime, DatetimeTz, ArrowTable, Int, Bigint
 ```
 
 使用 `list[T]` 定义列表，使用 `TypedDict` 定义闭合结构。函数参数展平为
 REST JSON 对象和 gRPC request message 字段；返回注解生成 response message。
+
+### REST JSON 扩展类型
+
+REST 按 Hook Schema 递归转换参数和返回值，适用于顶层参数、`TypedDict`
+字段及 `list[T]` 元素。业务函数收到的对象与 gRPC 一致：
+
+| Hook 类型 | REST JSON 格式（请求和返回通用） | Python 对象 |
+| --- | --- | --- |
+| `Bytes` | 标准 Base64 字符串，例如 `"AP8="` | `bytes`，示例为 `b"\x00\xff"` |
+| `Date` | `{"year":2024,"month":2,"day":29}` | `datetime.date` |
+| `Datetime` | Unix 毫秒整数，例如 `1720000000123` | 无时区的 `datetime.datetime` |
+| `DatetimeTz` | `{"timestamp":1720000000123,"offset_minutes":480}` | 带固定 UTC 偏移的 `datetime.datetime` |
+| `ArrowTable` | Arrow IPC **stream** 字节的标准 Base64 字符串 | `pyarrow.Table` |
+
+日期和时间的 JSON 格式沿用 gRPC 字段语义，不接受 ISO 日期字符串。
+`Datetime` 沿用执行进程本地时间语义，网关和 Worker 应配置相同的时区；
+`DatetimeTz` 的偏移单位为分钟，范围为 `-1439` 至 `1439`，不保存时区名称。
+两种时间类型都保留毫秒精度，返回值的不足一毫秒部分按向零方向截断。
+函数返回 `Datetime` 时使用无时区对象，返回 `DatetimeTz` 时使用带时区对象。
+
+Base64 使用标准字母表及所需的 `=` 填充，不接受空白字符。`Bytes` 的空值为
+`""`；空表仍需编码为包含 Schema 的有效 IPC stream。Arrow 的字段类型、空值
+和 Schema metadata 随 IPC 保留。网关依赖包含 `pyarrow`，业务 Runtime Env
+也必须安装 `pyarrow`，并在业务项目的 `dependencies` 中声明该依赖。
+
+客户端 Arrow 编码示例：
+
+```python
+import base64
+import pyarrow as pa
+
+table = pa.table({"value": [1, None, 3]})
+sink = pa.BufferOutputStream()
+with pa.ipc.new_stream(sink, table.schema) as writer:
+    writer.write_table(table)
+json_value = base64.b64encode(sink.getvalue().to_pybytes()).decode("ascii")
+
+# 解码 REST 返回的 ArrowTable 字段
+with pa.ipc.open_stream(pa.BufferReader(base64.b64decode(json_value))) as reader:
+    restored_table = reader.read_all()
+```
+
+请求中的错误类型、非法日期、越界时间戳、无效 Base64/IPC 和多余字段会返回
+HTTP 422，错误位置包含嵌套字段和列表索引。函数返回错误 Python 类型时，调用
+记录为 `FAILED`，响应中的 `result` 为 `null`，执行日志保留。
 
 ## 本地执行与内部编排
 
