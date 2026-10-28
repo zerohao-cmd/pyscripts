@@ -2037,6 +2037,12 @@ def create_app(
     if app_settings.serve_ui and ui_dist.is_dir():
         @app.get("/api-docs", include_in_schema=False)
         @app.get("/api-docs/", include_in_schema=False)
+        @app.get("/api-docs/rest", include_in_schema=False)
+        @app.get("/api-docs/rest/", include_in_schema=False)
+        @app.get("/api-docs/grpc", include_in_schema=False)
+        @app.get("/api-docs/grpc/", include_in_schema=False)
+        @app.get("/api-docs/types", include_in_schema=False)
+        @app.get("/api-docs/types/", include_in_schema=False)
         async def api_docs_page() -> FileResponse:
             return FileResponse(ui_dist / "index.html")
 
