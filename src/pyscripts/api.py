@@ -2035,6 +2035,8 @@ def create_app(
 
     ui_dist = app_settings.ui_dist_path.resolve()
     if app_settings.serve_ui and ui_dist.is_dir():
+        @app.get("/", include_in_schema=False)
+        @app.get("/index.html", include_in_schema=False)
         @app.get("/api-docs", include_in_schema=False)
         @app.get("/api-docs/", include_in_schema=False)
         @app.get("/api-docs/rest", include_in_schema=False)
@@ -2043,8 +2045,9 @@ def create_app(
         @app.get("/api-docs/grpc/", include_in_schema=False)
         @app.get("/api-docs/types", include_in_schema=False)
         @app.get("/api-docs/types/", include_in_schema=False)
-        async def api_docs_page() -> FileResponse:
-            return FileResponse(ui_dist / "index.html")
+        async def ui_page() -> FileResponse:
+            # Revalidate the HTML entry point so deployments load the new hashed assets.
+            return FileResponse(ui_dist / "index.html", headers={"Cache-Control": "no-cache"})
 
         app.mount("/", StaticFiles(directory=ui_dist, html=True), name="ui")
 
