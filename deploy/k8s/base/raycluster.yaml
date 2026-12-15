@@ -167,6 +167,9 @@ spec:
                   value: "1"
                 - name: PIP_DISABLE_PIP_VERSION_CHECK
                   value: "1"
+                # Allow slow package indexes to respond during runtime_env installs.
+                - name: PIP_DEFAULT_TIMEOUT
+                  value: "60"
               volumeMounts:
                 - name: ray-shm
                   mountPath: /dev/shm
