@@ -6,6 +6,7 @@ import importlib
 import shutil
 import sys
 import tempfile
+import threading
 import tomllib
 import urllib.parse
 import urllib.request
@@ -16,8 +17,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 import ray
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from pydantic import ValidationError
-from sc_hook import RemoteFunc, to_schema
+from sc_hook import CAPABILITIES, SDK_VERSION, RemoteFunc, to_schema
+from sc_hook._config import CONFIG_PROTOCOL, collect_configs
 
 from pyscripts.schemas import EndpointSpec, RevisionInterfaceSpec
 
@@ -29,6 +33,7 @@ class InterfaceMetadataError(RuntimeError):
     pass
 
 
+_discovery_lock = threading.RLock()
 PYPROJECT_MAX_BYTES = 1024 * 1024
 
 
@@ -88,8 +93,12 @@ def parse_artifact_interface(
         _verify_digest(archive_path, expected_digest)
         project = parse_interface_document(_read_pyproject(archive_path))
         _extract_archive(archive_path, source_root)
-        endpoints = _discover_hook_endpoints(source_root, project.modules)
-    return _build_interface(project, endpoints)
+        # Local inspectors share sys.path and sys.modules across publisher threads.
+        with _discovery_lock, collect_configs() as declarations:
+            endpoints = _discover_hook_endpoints(
+                source_root, project.modules, declarations
+            )
+    return _build_interface(project, endpoints, declarations)
 
 
 def parse_interface_document(document: Mapping[str, Any]) -> ArtifactProjectSpec:
@@ -163,6 +172,7 @@ def _valid_module_name(value: str) -> bool:
 def _discover_hook_endpoints(
     source_root: Path,
     module_names: tuple[str, ...],
+    declarations: list[type],
 ) -> list[EndpointSpec]:
     endpoints: list[EndpointSpec] = []
     source_text = str(source_root.resolve())
@@ -206,6 +216,7 @@ def _discover_hook_endpoints(
         # Ray discovery tasks use max_calls=1, but local development runs in a
         # long-lived process. Remove only modules loaded from this extraction.
         root = source_root.resolve()
+        owned = set()
         for name, module in tuple(sys.modules.items()):
             module_file = getattr(module, "__file__", None)
             if module_file is None:
@@ -215,7 +226,9 @@ def _discover_hook_endpoints(
             except (OSError, RuntimeError):
                 belongs_to_artifact = False
             if belongs_to_artifact:
+                owned.add(name)
                 sys.modules.pop(name, None)
+        declarations[:] = [cls for cls in declarations if cls.__module__ in owned]
 
     if not endpoints:
         raise InterfaceMetadataError("configured Hook modules contain no endpoints")
@@ -231,15 +244,42 @@ def _discover_hook_endpoints(
 def _build_interface(
     project: ArtifactProjectSpec,
     endpoints: list[EndpointSpec],
+    declarations: list[type],
 ) -> RevisionInterfaceSpec:
+    classes = {f"{cls.__module__}:{cls.__qualname__}": cls for cls in declarations}
+    if len(declarations) > 1:
+        raise InterfaceMetadataError("multiple config classes: " + ", ".join(classes))
+    name = next(iter(classes), None)
+    required = {"hook", "remote_call"}
+    if name:
+        required.add("config")
+    if not CAPABILITIES.issuperset(required):
+        raise InterfaceMetadataError("incompatible pyscripts-hook capabilities")
     try:
+        for raw in project.dependencies:
+            requirement = Requirement(raw)
+            if (
+                canonicalize_name(requirement.name) == "pyscripts-hook"
+                and (not requirement.marker or requirement.marker.evaluate())
+                and SDK_VERSION not in requirement.specifier
+            ):
+                raise InterfaceMetadataError(
+                    f"platform pyscripts-hook {SDK_VERSION} does not satisfy {requirement}"
+                )
         return RevisionInterfaceSpec(
             endpoints=endpoints,
+            config_class=name,
+            config_schema={
+                field: {"type": kind}
+                for field, kind in classes[name].__sc_schema__.items()
+            }
+            if name
+            else {},
             runtime_profile=project.runtime_profile,
             requires_python=project.requires_python,
             dependencies=list(project.dependencies),
         )
-    except ValidationError as error:
+    except (ValidationError, ValueError) as error:
         raise InterfaceMetadataError(
             f"invalid Hook interface metadata: {error}"
         ) from error
@@ -250,9 +290,13 @@ def _inspect_artifact_task(
     artifact_uri: str,
     expected_digest: str,
 ) -> dict[str, Any]:
-    return parse_artifact_interface(artifact_uri, expected_digest).model_dump(
-        mode="json"
-    )
+    interface = parse_artifact_interface(artifact_uri, expected_digest)
+    return {
+        "interface": interface.model_dump(mode="json"),
+        "sdk_version": SDK_VERSION,
+        "capabilities": sorted(CAPABILITIES),
+        "config_protocol": CONFIG_PROTOCOL,
+    }
 
 
 class RayArtifactInterfaceInspector:
@@ -306,7 +350,15 @@ class RayArtifactInterfaceInspector:
             raise InterfaceMetadataError(
                 f"Hook interface discovery failed: {type(error).__name__}: {error}"
             ) from error
-        interface = RevisionInterfaceSpec.model_validate(payload)
+        if (
+            payload.get("sdk_version") != SDK_VERSION
+            or payload.get("config_protocol") != CONFIG_PROTOCOL
+            or not CAPABILITIES.issubset(payload.get("capabilities", []))
+        ):
+            raise InterfaceMetadataError(
+                "Ray inspector and gateway use incompatible Hook SDKs"
+            )
+        interface = RevisionInterfaceSpec.model_validate(payload["interface"])
         if (
             interface.runtime_profile != project.runtime_profile
             or interface.requires_python != project.requires_python

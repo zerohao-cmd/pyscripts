@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import ray
+from sc_hook._config import ConfigSnapshot
 
 from pyscripts.runtime.loader import EndpointDefinition, VersionedRuntime
 
@@ -72,6 +73,7 @@ def run_compute_task(
     artifact_uri: str,
     artifact_digest: str,
     endpoint_manifest: list[dict[str, Any]],
+    config_snapshot: ConfigSnapshot | None = None,
     include_metadata: bool = False,
     capture: bool = False,
     invocation_log_max_bytes: int = 64 * 1024,
@@ -102,6 +104,7 @@ def run_compute_task(
                 artifact_digest=artifact_digest,
                 endpoints=endpoints,
                 capture=capture,
+                config_snapshot=config_snapshot,
             )
         else:
             if not isinstance(payload, dict):
@@ -116,6 +119,7 @@ def run_compute_task(
                 artifact_digest=artifact_digest,
                 endpoints=endpoints,
                 capture=capture,
+                config_snapshot=config_snapshot,
             )
         value = loop.run_until_complete(operation)
         if include_metadata:

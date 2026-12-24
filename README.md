@@ -23,6 +23,14 @@ into the same actor while retaining isolated Python module namespaces.
 - Operate services, revisions, Proto contract downloads, and invocation logs from a
   lightweight SolidJS console.
 
+## Service configuration
+
+Declare a service's runtime fields with [`@config`](./pyscripts_hook/README.md#service-configuration).
+After the first sync, open **服务 → 配置** and provide the production values.
+The gateway binds one immutable version per REST or gRPC invocation, including
+nested calls. Use `pyscripts-db --init` before upgrading the gateway and review
+the [deployment and rollback notes](./CONFIG_PLAN.md#82-上线与回退).
+
 ## Configuration
 
 项目部署步骤见 [deploy/README.md](./deploy/README.md)：准备数据库和对象存储、
@@ -55,7 +63,7 @@ uv run uvicorn pyscripts.api:app --reload
 正式部署统一使用 Kubernetes/K3s。Dockerfile 构建网关镜像（包含 Web UI），
 Kustomize 部署网关、RayCluster、认证、Service 和健康探针。
 PostgreSQL 和 S3 使用已有服务；具体步骤见 [部署指南](./deploy/README.md)。
-应用配置统一使用 dotenv `.env`：原生从启动目录读取，K8s 通过 Secret
+平台进程配置统一使用 dotenv `.env`：原生从启动目录读取，K8s 通过 Secret
 只读挂载到 `/app/.env`，两种方式使用相同语法和配置模型。
 
 ```bash

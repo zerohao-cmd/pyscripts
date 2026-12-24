@@ -16,6 +16,7 @@ from pyscripts.models import InvocationStatus
 from pyscripts.repository import PlatformRepository
 from pyscripts.runtime.directory import PoolOverloadedError, ProfilePoolScheduler
 from pyscripts.runtime.output import ExecutionOutcome
+from pyscripts.service_config import ConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +92,13 @@ class GrpcInvocationDispatcher:
                     grpc.StatusCode.UNAUTHENTICATED,
                     "valid API token required",
                 )
+            try:
+                target = await repository.bind_config(target, from_route=True)
+            except ConfigError as error:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION, error.detail["code"]
+                )
+                raise
             invocation = await repository.begin_invocation(target, transport="GRPC")
             request_id = invocation.id
 

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
 from packaging.version import Version
+from sc_hook._config import CONFIG_PROTOCOL, ConfigSnapshot
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pyscripts import service_config as configs
 from pyscripts.models import (
     AdminCredential,
     ApiAccessToken,
@@ -31,21 +33,23 @@ from pyscripts.models import (
     RuntimeProfileVersion,
     RuntimeTrackingMode,
     Service,
+    ServiceConfigVersion,
+    ServiceRelease,
     ServiceStatus,
+)
+from pyscripts.runtime.output import CapturedLogChunk
+from pyscripts.runtime.profiles import (
+    RuntimeProfileCompatibilityError,
+    validate_project_compatibility,
 )
 from pyscripts.schemas import (
     CreateRuntimeLabelRequest,
     CreateRuntimeProfileVersionRequest,
     CreateServiceRequest,
     ResolvedRevisionRequest,
-    UpdateServiceRequest,
     UpdateEndpointInvocationPolicyRequest,
+    UpdateServiceRequest,
 )
-from pyscripts.runtime.profiles import (
-    RuntimeProfileCompatibilityError,
-    validate_project_compatibility,
-)
-from pyscripts.runtime.output import CapturedLogChunk
 
 
 class NotFoundError(LookupError):
@@ -86,6 +90,10 @@ class ResolvedEndpoint:
     io_type: tuple[str, ...] = ("rest",)
     pip_source: str = "default"
     pip_index_url: str | None = None
+    config_version_id: uuid.UUID | None = None
+    config_class: str | None = None
+    config_schema: dict = field(default_factory=dict)
+    config_snapshot: ConfigSnapshot | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +109,7 @@ class InvocationRecord:
     service_name: str
     revision: str
     execution: InvocationExecution | None = None
+    config_version: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +129,7 @@ class PlatformRepository:
         return (
             isinstance(manifest, dict)
             and manifest.get("spec_version") == CURRENT_INTERFACE_SPEC_VERSION
+            and configs.supports_config(manifest)
         )
 
     @classmethod
@@ -317,6 +327,12 @@ class PlatformRepository:
         await self.session.execute(
             delete(Invocation).where(Invocation.service_id == service_id)
         )
+        service.active_config_version_id = None
+        await self.session.flush()
+        for table in (ServiceRelease, ServiceConfigVersion):
+            await self.session.execute(
+                delete(table).where(table.service_id == service_id)
+            )
         await self.session.execute(
             delete(RevisionContract).where(
                 RevisionContract.revision_id.in_(revision_ids)
@@ -637,6 +653,8 @@ class PlatformRepository:
     async def activate_runtime_profile(
         self,
         version_id: uuid.UUID,
+        *,
+        actor: str = "system",
     ) -> tuple[RuntimeProfileRecord, RuntimeProfileVersion | None, int]:
         version = await self.session.get(RuntimeProfileVersion, version_id)
         if version is None:
@@ -666,6 +684,36 @@ class PlatformRepository:
                     RevisionRuntimeProfile.tracking_mode
                     == RuntimeTrackingMode.TRACK_ACTIVE,
                 )
+            )
+        )
+        services = {
+            row.id: row
+            for row in await self.session.scalars(
+                select(Service)
+                .where(
+                    Service.id.in_(
+                        select(Revision.service_id).where(
+                            Revision.id.in_([b.revision_id for b in bindings])
+                        )
+                    )
+                )
+                .order_by(Service.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        }
+        # A release restore can pin a binding while we're waiting for its service lock.
+        bindings = list(
+            await self.session.scalars(
+                select(RevisionRuntimeProfile)
+                .where(
+                    RevisionRuntimeProfile.revision_id.in_(
+                        [b.revision_id for b in bindings]
+                    ),
+                    RevisionRuntimeProfile.tracking_mode
+                    == RuntimeTrackingMode.TRACK_ACTIVE,
+                )
+                .execution_options(populate_existing=True)
             )
         )
         target = RuntimeProfileRecord(label, version)
@@ -710,6 +758,11 @@ class PlatformRepository:
                     "tracking_mode": RuntimeTrackingMode.TRACK_ACTIVE.value,
                 }
                 revision.manifest = manifest
+                service = services[revision.service_id]
+                if service.active_revision_id == revision.id:
+                    await configs.record_release(
+                        self.session, service, revision, "RUNTIME", actor
+                    )
 
         label.active_version_id = version.id
         version.status = RuntimeProfileStatus.ACTIVE
@@ -829,14 +882,24 @@ class PlatformRepository:
         limit: int = 100,
     ) -> list[InvocationRecord]:
         statement = (
-            select(Invocation, Service.name, Revision.revision, InvocationExecution)
+            select(
+                Invocation,
+                Service.name,
+                Revision.revision,
+                InvocationExecution,
+                ServiceConfigVersion.version,
+            )
             .join(Service, Service.id == Invocation.service_id)
             .join(Revision, Revision.id == Invocation.revision_id)
             .outerjoin(
                 InvocationExecution,
                 InvocationExecution.invocation_id == Invocation.id,
             )
-            .order_by(Invocation.created_at.desc())
+            .outerjoin(
+                ServiceConfigVersion,
+                ServiceConfigVersion.id == InvocationExecution.config_version_id,
+            )
+            .order_by(Invocation.created_at.desc(), Invocation.started_at.desc())
             .limit(limit)
         )
         if service_id is not None:
@@ -844,10 +907,7 @@ class PlatformRepository:
                 raise NotFoundError("service does not exist")
             statement = statement.where(Invocation.service_id == service_id)
         rows = await self.session.execute(statement)
-        return [
-            InvocationRecord(invocation, service_name, revision, execution)
-            for invocation, service_name, revision, execution in rows
-        ]
+        return [InvocationRecord(*row) for row in rows]
 
     async def list_invocation_logs(
         self,
@@ -950,6 +1010,13 @@ class PlatformRepository:
             "spec_version": 2,
             "endpoints": [endpoint.to_manifest() for endpoint in request.endpoints],
         }
+        if request.config_class:
+            manifest.update(
+                config_class=request.config_class,
+                config_schema=request.config_schema,
+                config_protocol=CONFIG_PROTOCOL,
+                config_schema_digest=configs.schema_digest(request.config_schema),
+            )
         if request.grpc_contract is not None:
             manifest["grpc_contract"] = request.grpc_contract.model_dump(
                 mode="json", exclude_none=True
@@ -1034,14 +1101,77 @@ class PlatformRepository:
         await self.session.flush()
         return revision
 
-    async def activate_revision(
-        self, service_id: uuid.UUID, revision_id: uuid.UUID
-    ) -> Revision:
+    async def lock_service(self, service_id: uuid.UUID) -> Service:
         service = await self.session.scalar(
-            select(Service).where(Service.id == service_id).with_for_update()
+            select(Service)
+            .where(Service.id == service_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if service is None:
             raise NotFoundError("service does not exist")
+        return service
+
+    async def _restore_environment(
+        self, revision: Revision, release: ServiceRelease
+    ) -> None:
+        binding = await self.session.get(RevisionRuntimeProfile, revision.id)
+        if not binding and not release.runtime_profile_version_id:
+            if revision.runtime_profile != release.runtime_profile:
+                raise InvalidTransitionError("unregistered runtime changed")
+            return
+        if not binding or not release.runtime_profile_version_id:
+            raise InvalidTransitionError("release runtime binding unavailable")
+        version = await self.session.scalar(
+            select(RuntimeProfileVersion)
+            .where(RuntimeProfileVersion.id == release.runtime_profile_version_id)
+            .with_for_update()
+        )
+        if (
+            not version
+            or version.label_id != binding.runtime_label_id
+            or version.status
+            not in {RuntimeProfileStatus.ACTIVE, RuntimeProfileStatus.READY}
+        ):
+            raise InvalidTransitionError("release runtime is no longer available")
+        profile = await self.get_runtime_profile(version.id, require_usable=True)
+        try:
+            validate_project_compatibility(
+                profile,
+                requires_python=binding.validation_result["requires_python"],
+                dependencies=binding.validation_result["dependencies"],
+            )
+        except (KeyError, RuntimeProfileCompatibilityError) as error:
+            raise InvalidTransitionError("release runtime is incompatible") from error
+        if binding.runtime_profile_version_id != version.id:
+            binding.runtime_profile_version_id = version.id
+            binding.tracking_mode = RuntimeTrackingMode.PINNED
+            binding.validation_result = {
+                **binding.validation_result,
+                "resolved_profile_ref": version.profile_ref,
+            }
+            revision.runtime_profile = version.profile_ref
+            revision.manifest = {
+                **revision.manifest,
+                "runtime": {
+                    "label": profile.label.name,
+                    "profile_ref": version.profile_ref,
+                    "environment_digest": version.environment_digest,
+                    "tracking_mode": RuntimeTrackingMode.PINNED.value,
+                },
+            }
+
+    async def activate_revision(
+        self,
+        service_id: uuid.UUID,
+        revision_id: uuid.UUID,
+        *,
+        values: dict | None = None,
+        confirm_removal: bool = False,
+        actor: str = "system",
+        release: ServiceRelease | None = None,
+    ) -> Revision:
+        service = await self.lock_service(service_id)
 
         revision = await self.session.scalar(
             select(Revision).where(
@@ -1051,7 +1181,10 @@ class PlatformRepository:
         )
         if revision is None:
             raise NotFoundError("revision does not exist")
-        if revision.status not in {RevisionStatus.READY, RevisionStatus.ACTIVE}:
+        allowed = {RevisionStatus.READY, RevisionStatus.ACTIVE}
+        if release:
+            allowed.add(RevisionStatus.DRAINING)
+        if revision.status not in allowed:
             raise InvalidTransitionError(
                 f"cannot activate revision in {revision.status.value} state"
             )
@@ -1077,6 +1210,17 @@ class PlatformRepository:
                     grpc_method_paths,
                     self._grpc_service_names(revision),
                 )
+        if release:
+            await self._restore_environment(revision, release)
+        await configs.select_config(
+            self.session,
+            service,
+            revision,
+            values=values,
+            confirm_removal=confirm_removal,
+            actor=actor,
+            release=release,
+        )
         if service.active_revision_id and service.active_revision_id != revision.id:
             old_revision = await self.session.get(Revision, service.active_revision_id)
             if old_revision is not None:
@@ -1099,6 +1243,14 @@ class PlatformRepository:
                     "revision": revision.revision,
                 },
             )
+        )
+        await configs.record_release(
+            self.session,
+            service,
+            revision,
+            "RESTORE" if release else "ACTIVATE",
+            actor,
+            release,
         )
         await self.session.flush()
         return revision
@@ -1142,6 +1294,13 @@ class PlatformRepository:
                 "service active revision is unavailable; activate a ready revision first"
             )
         self._require_current_interface(revision)
+        await configs.snapshot(
+            self.session,
+            service.id,
+            service.active_config_version_id,
+            revision.manifest.get("config_class"),
+            revision.manifest.get("config_schema", {}),
+        )
         grpc_method_paths = self._grpc_method_paths(revision)
         if grpc_method_paths:
             await self._assert_grpc_routes_available(
@@ -1293,6 +1452,15 @@ class PlatformRepository:
     async def resolve_endpoint(
         self, service_name: str, endpoint_id: str
     ) -> ResolvedEndpoint:
+        # A joined query that waits on FOR SHARE can still see old rows in
+        # the other tables. Read the binding only after acquiring the lock.
+        service_id = await self.session.scalar(
+            select(Service.id)
+            .where(Service.name == service_name, Service.status == ServiceStatus.ACTIVE)
+            .with_for_update(read=True)
+        )
+        if service_id is None:
+            raise NotFoundError("active service endpoint does not exist")
         row = (
             await self.session.execute(
                 select(Service, Revision, Endpoint, RuntimeProfileVersion)
@@ -1308,11 +1476,11 @@ class PlatformRepository:
                     == RevisionRuntimeProfile.runtime_profile_version_id,
                 )
                 .where(
-                    Service.name == service_name,
-                    Service.status == ServiceStatus.ACTIVE,
+                    Service.id == service_id,
                     Revision.status == RevisionStatus.ACTIVE,
                     Endpoint.endpoint_id == endpoint_id,
                 )
+                .execution_options(populate_existing=True)
             )
         ).one_or_none()
         if row is None:
@@ -1366,7 +1534,9 @@ class PlatformRepository:
             revision=revision.revision,
             artifact_uri=revision.artifact_uri,
             artifact_digest=revision.artifact_digest,
-            runtime_profile=(profile.profile_ref if profile else revision.runtime_profile),
+            runtime_profile=(
+                profile.profile_ref if profile else revision.runtime_profile
+            ),
             endpoint_manifest=endpoint_manifest,
             endpoint_id=endpoint.endpoint_id,
             task_type=endpoint.task_type,
@@ -1381,7 +1551,41 @@ class PlatformRepository:
             io_type=tuple(endpoint_spec.get("io_type", ["rest"])),
             pip_source=profile.pip_source if profile else "default",
             pip_index_url=profile.pip_index_url if profile else None,
+            config_version_id=service.active_config_version_id,
+            config_class=revision.manifest.get("config_class"),
+            config_schema=revision.manifest.get("config_schema", {}),
         )
+
+    async def bind_config(
+        self, target: ResolvedEndpoint, *, from_route: bool = False
+    ) -> ResolvedEndpoint:
+        version_id = target.config_version_id
+        if from_route and target.config_class:
+            # Same-revision edits are visible immediately. An already matched older
+            # route must keep its original revision / runtime / config tuple.
+            service = await self.session.scalar(
+                select(Service)
+                .where(Service.id == target.service_id)
+                .with_for_update(read=True)
+            )
+            if not service or service.status != ServiceStatus.ACTIVE:
+                raise configs.ConfigError("CONFIG_NOT_READY", "Service is not active")
+            if service.active_revision_id == target.revision_id:
+                runtime_id = await self.session.scalar(
+                    select(RevisionRuntimeProfile.runtime_profile_version_id).where(
+                        RevisionRuntimeProfile.revision_id == target.revision_id
+                    )
+                )
+                if runtime_id == target.runtime_profile_version_id:
+                    version_id = service.active_config_version_id
+        snapshot = await configs.snapshot(
+            self.session,
+            target.service_id,
+            version_id,
+            target.config_class,
+            target.config_schema,
+        )
+        return replace(target, config_version_id=version_id, config_snapshot=snapshot)
 
     async def begin_invocation(
         self,
@@ -1389,6 +1593,13 @@ class PlatformRepository:
         *,
         transport: str,
     ) -> Invocation:
+        if target.config_class and (
+            not target.config_snapshot
+            or target.config_snapshot.version_id != str(target.config_version_id)
+        ):
+            raise configs.ConfigError(
+                "CONFIG_NOT_READY", "Unbound invocation configuration"
+            )
         invocation = Invocation(
             service_id=target.service_id,
             revision_id=target.revision_id,
@@ -1402,6 +1613,7 @@ class PlatformRepository:
         self.session.add(
             InvocationExecution(
                 invocation_id=invocation.id,
+                config_version_id=target.config_version_id,
                 runtime_profile_version_id=target.runtime_profile_version_id,
                 runtime_profile_ref=target.runtime_profile,
                 environment_digest=target.environment_digest,

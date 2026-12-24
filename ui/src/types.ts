@@ -22,6 +22,9 @@ export type RuntimeProfileStatus =
   | "RETIRED";
 
 export interface Service {
+  active_config_version_id?: string | null;
+  active_config_version?: number | null;
+  config_pending?: boolean;
   id: string;
   name: string;
   git_url: string;
@@ -64,6 +67,9 @@ export interface EndpointInvocationPolicy {
 }
 
 export interface Revision {
+  config_status: ConfigStatus;
+  missing_fields: string[];
+  can_activate: boolean;
   id: string;
   service_id: string;
   revision: string;
@@ -83,6 +89,8 @@ export interface ServiceDetail extends Service {
 }
 
 export interface Invocation {
+  config_version?: number | null;
+  config_version_id?: string | null;
   id: string;
   service_id: string;
   service: string;
@@ -230,4 +238,60 @@ export interface UpdateServiceInput {
   git_branch?: string | null;
   tracking_mode?: "manual" | "poll" | "webhook";
   check_interval_seconds?: number | null;
+}
+
+export type ConfigStatus = "NOT_REQUIRED" | "COMPLETE" | "PENDING" | "REMOVAL_PENDING";
+export type ConfigValues = Record<string, string | number>;
+export interface ConfigField {
+  name: string;
+  type: "int" | "str";
+  change: "ADDED" | "TYPE_CHANGED" | "UNCHANGED";
+}
+export interface ConfigForm {
+  active_revision_id: string | null;
+  active_config_version_id: string | null;
+  active_config_version: number | null;
+  release_id: string | null;
+  target_revision_id: string | null;
+  revision?: string;
+  revision_status?: RevisionStatus;
+  service_status: ServiceStatus;
+  config_status: ConfigStatus;
+  fields: ConfigField[];
+  removed_fields: string[];
+  missing_fields: string[];
+  initial_values: ConfigValues;
+}
+export interface ExpectedBinding {
+  expected_active_revision_id: string | null;
+  expected_active_config_version_id: string | null;
+  expected_release_id: string | null;
+  confirm_removal: boolean;
+}
+export interface SaveConfig extends ExpectedBinding {
+  mode: "ACTIVATE_REVISION" | "APPLY";
+  target_revision_id: string;
+  values: ConfigValues;
+}
+interface HistoryItem {
+  id: string;
+  version: number;
+  revision_id: string;
+  source: string;
+  created_by: string;
+  created_at: string;
+}
+export interface ConfigVersion extends HistoryItem {
+  active: boolean;
+}
+export interface ConfigDetail extends ConfigVersion {
+  compatible: boolean;
+  values: ConfigValues;
+  changed_fields: string[];
+}
+export interface Release extends HistoryItem {
+  revision: string;
+  runtime_profile: string;
+  config_version_id: string | null;
+  config_version: number | null;
 }

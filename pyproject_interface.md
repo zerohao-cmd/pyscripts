@@ -158,6 +158,12 @@ result = await calculate_total.remote_call(items)
 - 内部调用深度上限为 16；取消父调用会取消正在等待的 Compute ObjectRef；
 - 子任务 stdout/stderr 会合并到父调用的日志结果中。
 
+## 服务级配置声明
+
+使用 `from sc_hook import config`，对普通类加 `@config`，见 [SDK 示例](./pyscripts_hook/README.md#service-configuration)。项目可声明 `pyscripts-hook>=0.2,<0.3`。每个 Revision 最多一个配置类，只接受原生 `str` 和 `int` 字段，生产环境必须显式填写所有字段。字段数、值长度和整数范围见 [配置限制](./CONFIG_PLAN.md#24-容量和版本)。
+
+配置类位于独立模块时，在 Hook 模块顶层导入或使用 `modules = ["service", "settings"]`。仅在函数体中导入的模块不会自动被发布探测发现。可以在模块顶层创建配置实例，读取字段和创建依赖其值的客户端应放在调用期间。生产值不进入参数、公开 Proto 或环境变量。字段类型变化或新增会暂停自动激活，移除全部配置需要管理员确认。
+
 ## 发布流程
 
 1. 读取 `pyproject.toml` 中的 Runtime Label、模块列表和依赖约束；
@@ -165,8 +171,8 @@ result = await calculate_total.remote_call(items)
 3. 将不可变 ZIP 发布到对象存储；
 4. 在目标 Runtime Env 的临时 Ray Task 中导入 Hook 模块；
 5. 校验 endpoint ID、函数类型、注解和资源设置；
-6. 生成不可变 Endpoint Manifest；
+6. 生成包含 Endpoint 和配置字段定义的 Manifest，排除配置默认值和生产值。
 7. 为 gRPC endpoint 生成稳定字段编号的 Proto/Descriptor；
-8. 生成 Revision、Artifact digest 并激活。
+8. 生成 Revision、Artifact digest，在服务未停止且配置就绪时激活。
 
 运行时只消费持久化 Manifest，不会在每次请求时重新发现接口。

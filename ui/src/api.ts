@@ -1,5 +1,6 @@
 import type {
   AdminSession,
+  ConfigForm, ConfigVersion, ConfigDetail, Release, ExpectedBinding, SaveConfig,
   ApiToken,
   Contract,
   CreateServiceInput,
@@ -25,7 +26,7 @@ let unauthorizedHandler: (() => void) | undefined;
 export class ApiError extends Error {
   readonly status: number;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, readonly code?: string, readonly fields?: Record<string, string>) {
     super(message);
     this.name = "ApiError";
     this.status = status;
@@ -41,18 +42,22 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!response.ok) {
+    let detail: { code?: string; fields?: Record<string, string>; message?: string } = {};
     let message = `${response.status} ${response.statusText}`;
     try {
       const body = (await response.json()) as { detail?: unknown };
       if (typeof body.detail === "string") message = body.detail;
-      else if (body.detail) message = JSON.stringify(body.detail);
+      else if (body.detail) {
+        detail = body.detail as typeof detail;
+        message = detail.message ?? JSON.stringify(body.detail);
+      }
     } catch {
       // Keep the HTTP status fallback when the response is not JSON.
     }
     if (response.status === 401 && path.startsWith("/admin/")) {
       unauthorizedHandler?.();
     }
-    throw new ApiError(response.status, message);
+    throw new ApiError(response.status, message, detail.code, detail.fields);
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
@@ -145,6 +150,20 @@ export const api = {
     request<WebhookConfig>(`/admin/services/${serviceId}/webhook`, {
       method: "DELETE",
     }),
+  config: (id: string, revision?: string) =>
+    request<ConfigForm>(`/admin/services/${id}/config${revision ? "?revision_id=" + revision : ""}`),
+  configVersions: (id: string, before?: number) =>
+    request<ConfigVersion[]>(`/admin/services/${id}/config/versions${before ? "?before=" + before : ""}`),
+  configDetail: (id: string, versionId: string) =>
+    request<ConfigDetail>(`/admin/services/${id}/config/versions/${versionId}`),
+  saveConfig: (id: string, body: SaveConfig) =>
+    request(`/admin/services/${id}/config/versions`, { method: "POST", body: JSON.stringify(body) }),
+  restoreConfig: (id: string, versionId: string, body: ExpectedBinding) =>
+    request(`/admin/services/${id}/config/versions/${versionId}/restore`, { method: "POST", body: JSON.stringify(body) }),
+  releases: (id: string, before?: number) =>
+    request<Release[]>(`/admin/services/${id}/releases${before ? "?before=" + before : ""}`),
+  restoreRelease: (id: string, releaseId: string, body: ExpectedBinding) =>
+    request(`/admin/services/${id}/releases/${releaseId}/restore`, { method: "POST", body: JSON.stringify(body) }),
   revisions: (serviceId: string) =>
     request<Revision[]>(`/admin/services/${serviceId}/revisions`),
   createRevision: (serviceId: string) =>

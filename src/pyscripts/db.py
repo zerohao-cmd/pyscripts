@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from sqlalchemy import inspect
+from sqlalchemy import inspect, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -13,13 +13,20 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from pyscripts.config import Settings
-from pyscripts.models import Base
+from pyscripts.models import (
+    Base,
+    Revision,
+    RevisionRuntimeProfile,
+    Service,
+    ServiceRelease,
+)
 
 
 def create_engine(settings: Settings) -> AsyncEngine:
     return create_async_engine(
         settings.sqlalchemy_url,
         echo=settings.database_echo,
+        hide_parameters=True,
         pool_pre_ping=True,
     )
 
@@ -89,6 +96,50 @@ def _create_and_upgrade_schema(connection: Connection) -> None:
         column["name"]
         for column in inspect(connection).get_columns("invocation_executions")
     }
+    uuid_type = "UUID" if connection.dialect.name == "postgresql" else "CHAR(32)"
+    for table, columns, field in (
+        ("services", service_columns, "active_config_version_id"),
+        ("invocation_executions", execution_columns, "config_version_id"),
+    ):
+        if field not in columns:
+            connection.exec_driver_sql(
+                f"ALTER TABLE {table} ADD COLUMN {field} {uuid_type} "
+                "REFERENCES service_config_versions(id) ON DELETE RESTRICT"
+            )
+        connection.exec_driver_sql(
+            f"CREATE INDEX IF NOT EXISTS ix_{table}_{field} ON {table} ({field})"
+        )
+
+    # Preserve the currently selected release on upgrade, including stopped services.
+    existing = select(ServiceRelease.id).where(ServiceRelease.service_id == Service.id)
+    bindings = connection.execute(
+        select(
+            Service.id,
+            Revision.id,
+            Revision.runtime_profile,
+            RevisionRuntimeProfile.runtime_profile_version_id,
+            Service.active_config_version_id,
+        )
+        .join_from(Service, Revision, Service.active_revision_id == Revision.id)
+        .outerjoin(
+            RevisionRuntimeProfile, Revision.id == RevisionRuntimeProfile.revision_id
+        )
+        .where(~existing.exists())
+    ).all()
+    for service, revision, profile, runtime_id, config_id in bindings:
+        connection.execute(
+            ServiceRelease.__table__.insert().values(
+                service_id=service,
+                revision_id=revision,
+                version=1,
+                runtime_profile=profile,
+                runtime_profile_version_id=runtime_id,
+                config_version_id=config_id,
+                created_by="system",
+                source="MIGRATION",
+            )
+        )
+
     if "log_bytes" not in execution_columns:
         connection.exec_driver_sql(
             "ALTER TABLE invocation_executions "

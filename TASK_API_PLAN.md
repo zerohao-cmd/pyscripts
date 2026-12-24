@@ -1,6 +1,6 @@
 # PyScripts 异步任务 API 改造计划
 
-> 本文是实施提案。下文的接口、表和配置尚未上线。保留时间与容量参数均为建议值。
+> 异步任务 API 仍是实施提案。同步 REST 和 gRPC 已在当前工作区实现 Config 绑定和执行快照列。新增异步任务时复用这部分实现。保留时间与容量参数均为建议值。
 
 ## 1. 要解决的问题
 
@@ -17,6 +17,8 @@
 **两种协议共享 ID、归属和状态。** 双协议 Endpoint 的结果可通过两种协议读取，单协议 Endpoint 只通过声明的协议交付业务数据。补交用原协议、原方法和原内容，切换协议重交同一 ID 返回冲突，不创建第二个任务。两种协议的状态接口都能凭 ID 查询本人任务。
 
 **在约定的去重期内，同一 ID 至多注册一个逻辑任务。** 客户端断线、轮询超时和重复读取不改变执行。数据库提交与 Ray 派发之间存在故障窗口，无法保证外部系统的副作用恰好一次。对执行情况不明的任务禁止自动重跑。
+
+**任务在注册时固定代码、运行环境和生产配置。** 后续修改或回滚配置只影响新任务。执行快照中的 `config_version_id` 由平台填写，调用者无需传入。配置声明、激活和回滚规则见 [Config 改造计划](CONFIG_PLAN.md)。
 
 ### 1.1 客户端恢复流程
 
@@ -170,6 +172,7 @@ if "GRPC" in info.available_formats:
 | 缺少、重复或非法 ID，注册参数格式不合法 | 422 | INVALID_ARGUMENT | 拒绝注册 |
 | 未找到、无权访问，或新任务请求了不可用 Endpoint | 404 | NOT_FOUND | 不透露其他调用者的信息 |
 | 同一所有者、同 ID、不同内容 | 409 | ALREADY_EXISTS | `TASK_ID_CONFLICT`，不覆盖 |
+| 新任务的活动 Revision 需要配置但没有可用版本 | 409 | FAILED_PRECONDITION | `CONFIG_NOT_READY`，不占用 ID。待配置的新 Revision 不影响旧活动版本 |
 | 新任务超过队列配额 | 429 | RESOURCE_EXHAUSTED | 退避，补交已有任务不占新配额 |
 | 结果尚未就绪 | 202 + Retry-After | FAILED_PRECONDITION | `RESULT_NOT_READY`，转查状态 |
 | 成功或有业务失败响应 | 200 | OK | 返回对应类型，业务失败有错误和日志 |
@@ -214,17 +217,17 @@ flowchart LR
 
 - 沿用 Bearer Token。将 [validate_api_token](src/pyscripts/repository.py) 的底层查询扩展为返回有效的 `ApiAccessToken.id`，保留原布尔接口供同步调用。首版以这个 ID 作为任务所有者，三项操作都校验。仅保存 ID，不保存 Token 明文。共享 Token 即共享任务可见性，撤销后失去访问权，新 Token 默认不继承。若需要无缝轮换，先引入跨 Token 稳定的调用方身份。
 - `task_id` 为全局唯一 UUID，规范化后与现有 `invocations.id`、Ray 上下文的 `request_id` 一致。旧同步记录没有任务归属，禁止用任务 API 读取或覆盖。其他所有者重复提交同一 ID 统一返回不可见。
-- 请求摘要使用带版本号的无歧义编码，覆盖协议、提交目标和参数。REST 目标为服务名和 Endpoint ID，参数为严格 JSON，递归排序对象键，保留数组顺序，拒绝重复键和非有限数值，固定数值序列化规则。gRPC 目标为完整提交 RPC 路径，参数为原始 protobuf 字节。重试应复用原序列化内容，字节不同按冲突处理，避免网关解析业务消息。摘要排除 Token、时间、追踪头及当前活动 Revision。
-- **先按身份和 ID 查旧任务，再解析活动版本**。相同摘要直接返回原状态，包括已失败、已超时和已停止服务的任务。不同摘要返回冲突。补交不能触发重排队、更新参数、重置计时或延长保留期。
+- 请求摘要使用带版本号的无歧义编码，覆盖协议、提交目标和参数。REST 目标为服务名和 Endpoint ID，参数为严格 JSON，递归排序对象键，保留数组顺序，拒绝重复键和非有限数值，固定数值序列化规则。gRPC 目标为完整提交 RPC 路径，参数为原始 protobuf 字节。重试应复用原序列化内容，字节不同按冲突处理，避免网关解析业务消息。摘要排除 Token、时间、追踪头及平台选择的代码、环境和配置版本。生产配置值也不参与摘要。
+- **先按身份和 ID 查旧任务，再解析活动版本。** 相同摘要直接返回原状态，包括已失败、已超时和已停止服务的任务。不同摘要返回冲突。补交不能改写 `config_version_id`、触发重排队、更新参数、重置计时或延长保留期。
 
 ### 3.2 最小持久化变更
 
-复用 [models.py](src/pyscripts/models.py) 的调用、执行快照及日志表。登记表负责 ID 唯一性和调度，调用表仍是执行状态的唯一来源。建议仅做增量建表。
+复用 [models.py](src/pyscripts/models.py) 的调用、执行快照及日志表。登记表负责 ID 唯一性和调度，调用表仍是执行状态的唯一来源。采用增量建表和可空列迁移。
 
 | 表 | 主要字段和规则 |
 | --- | --- |
 | `invocations` | 异步任务显式赋值 `id=task_id`，初始 `ACCEPTED`，`started_at=NULL`。同步调用保持自动生成 UUID |
-| `invocation_executions` | 复用运行环境版本、环境摘要、Artifact 摘要及执行类型。首次注册即写入 |
+| `invocation_executions` | 首次注册即写入 `runtime_profile_version_id`、`config_version_id`、环境摘要、Artifact 摘要及执行类型。`config_version_id` 是带索引的可空 UUID 外键，指向 `service_config_versions.id`，删除受限 |
 | `invocation_logs` | 沿用日志分块、时间戳和截断标记，保留期内与任务关联 |
 | 新增 `task_requests` | `task_id` 主键，`owner_token_id`、`request_digest`、`digest_version`、原目标、`contract_id`、结果 RPC 路径、`error_code`、`format_errors`、`needs_reconciliation`、排队截止时间、`next_run_at`、`lease_owner`、`lease_epoch`、`lease_until`、结果和去重截止时间。可空唯一外键 `invocation_id` 引用同 ID 的调用，删除时置空供保留去重标记 |
 | 新增 `task_payloads` | 主键 `(task_id, kind, format)`。区分请求与返回、REST 与 GRPC。保存内联字节或稳定对象 URI，二者互斥，另存大小和摘要 |
@@ -237,8 +240,24 @@ flowchart LR
 1. 校验凭据、ID、请求尺寸和基础结构，计算摘要。命中已有任务时直接走去重路径，已有任务不受新任务开关和配额影响。
 2. 未命中时，准备载荷。若走 S3，将大参数写入本次尝试专用的不可变对象，校验后再引用。并发败者和事务失败留下的未引用对象由清理器回收。数据库事务期间不等待远端上传或 Ray。
 3. 在短事务内执行 `INSERT INTO task_requests (...) VALUES (...) ON CONFLICT (task_id) DO NOTHING RETURNING task_id`。没有插入的请求重新读取胜者并校验所有者、摘要。**唯一约束裁决并发**，不得依赖进程锁或单独的预查询。
-4. 仅胜者检查服务启停、协议、配额和活动契约，锁定与发布、环境切换协调的版本绑定。验证 REST Schema，在同一事务写入 `ACCEPTED` 调用、执行快照、参数引用并关联登记行。若预校验耗时长则提前做，事务内比对版本，变化时重验。任一步失败回滚全部记录，包括与历史同步 ID 的主键碰撞。
+4. 仅胜者检查服务启停、协议、配额和活动契约。与发布、环境切换和配置更新协调加锁，读取同一时点的代码、运行环境与配置绑定。验证 REST Schema 和配置兼容性，在同一事务写入 `ACCEPTED` 调用、执行快照、参数引用并关联登记行。若预校验耗时长则提前做，事务内比对版本，变化时重验。任一步失败回滚全部记录，包括与历史同步 ID 的主键碰撞。
 5. 提交成功才返回。Dispatcher 轮询已提交记录，数据库同时充当持久队列。即使在提交后、响应前进程崩溃，也有完整的任务可恢复。通知只用于降低等待时间，不能成为唯一唤醒机制。
+
+### 3.4 执行快照的配置绑定
+
+首次登记时从同一事务读取活动绑定。代码激活、Config 保存、Runtime Label 变更和整次发布恢复都会产生关联的 `service_releases` 记录。可按发布记录核对三项版本，任务恢复以本次执行记录中已经持久化的 ID 为准。恢复历史发布可能重新启用 DRAINING 代码或旧配置，绝不改变已登记任务的代码、运行环境或配置。待补齐字段、待确认移除全部配置的 READY 代码不会抢占活动绑定。
+
+同步 gRPC 可保留已匹配旧路由的引用。异步注册必须在事务内重新核实服务、方法与活动绑定，不能直接接受过期路由快照。旧 ID 的重放先查登记记录，不受本次路由或配置是否就绪影响。
+
+| 快照项 | 持久化位置 | 首次注册时的数据来源 |
+| --- | --- | --- |
+| 代码 | `invocations.revision_id` | 已核验的活动 Revision |
+| 运行环境 | `invocation_executions.runtime_profile_version_id` | 该 Revision 当时绑定的环境版本 |
+| 生产配置 | `invocation_executions.config_version_id` | 同一服务的 `active_config_version_id`，按该 Revision 的 `config_schema` 校验 |
+
+- REST 和 gRPC 走相同的登记逻辑。没有声明 Config 的 Revision 和既有无配置历史记录使用 `NULL`，不得事后回填当前值。声明了 Config 时必须绑定一份属于该服务且字段、类型完整匹配的不可变配置。禁止通过 params 或 metadata 指定平台版本。
+- 快照只存引用。配置值不进入请求、任务表、对象存储载荷、公共 `TaskInfo` 或业务 Proto。管理员调用详情显示版本号和 ID。状态查询、已完成结果读取及幂等重放都不依赖重新加载配置。
+- 例如任务 A 在 V3 下注册，排队期间切到 V4。A 的补交、重新领取和所有子调用仍使用 V3，新 ID 的任务 B 使用 V4。之后再修改或回滚配置也不改变 A 和 B。
 
 ## 4. 后台调度、断线和故障恢复
 
@@ -253,10 +272,14 @@ flowchart LR
 | 终态 | 无 | 状态不可倒退。结果过期只改变可读性。保留已有 `CANCELLED` 枚举，本期没有用户取消入口 |
 
 1. 按全局和运行环境并发余量限量领取。PostgreSQL 用 `FOR UPDATE OF ... SKIP LOCKED` 选取到期、未被有效租约占用的 `ACCEPTED` 任务，事务中写入执行者、递增的租约代次和截止时间。立即提交，执行期间不持有行锁。
-2. 按任务记录中的 `revision_id`、`runtime_profile_version_id`、环境和 Artifact 摘要重建 `ResolvedEndpoint`。保留完整 Manifest 供内部调用，重新签发短期下载地址。禁止再次用当前活动路由选择代码或环境。
+2. 按快照中的 `revision_id`、`runtime_profile_version_id`、环境和 Artifact 摘要重建 `ResolvedEndpoint`。按 `config_version_id` 读取原服务的不可变配置，用原 Revision 校验并生成只读执行上下文。保留完整 Manifest 供内部调用，重新签发短期下载地址。重启和重新领取走同一路径，禁止改查当前活动绑定或使用测试默认值。
 3. 下载并核验参数，REST 用固定 Schema 恢复 Python 值，gRPC 保留原始字节。复用 IO 预留和 Compute 并发限制。在实际调用业务 `.remote()` 之前，按任务 ID、租约代次、有效期和原状态条件更新为 `RUNNING`，设置 `started_at`，提交成功后才能派发。更新失败释放预留，禁止执行。调度器需提供这个明确的派发边界。
 4. 在执行和结果落盘阶段定时续租。完成写入必须校验同一代次和状态，旧执行者不得覆盖已确认的终态。将输出、错误、日志、计时和终态一起提交，成功状态必须能对应到已持久化的结果。
 5. 排队时间、脚本执行时间、客户端等待时间分别计时。容量不足且确定未派发时，释放租约，带退避回到队列。排队过久记 `TIMED_OUT / QUEUE_TIMEOUT`。执行超时沿用 `invocation_timeout_seconds` 和现有按 IO lease 或 Compute ObjectRef 取消的机制，标为 `TIMED_OUT / EXECUTION_TIMEOUT`。客户端断线不触发这些取消动作。
+
+复用 `service_config.snapshot()` 校验并读取配置。缓存按服务、不可变版本 ID 和字段定义摘要隔离，进程内最多 256 条 LRU。即使热更新后旧条目已淘汰，恢复时也按原 ID 加载。配置最多 100 个字段，规范化 JSON 不超过 64 KiB。业务参数配额独立计算，调度内存需要计入并发快照的开销。派发前核验 SDK 能力、配置协议与 V10 Actor 兼容性，旧执行器不得领取需要 Config 的任务。
+
+Dispatcher 将固定的版本 ID 和对应字段值通过内部参数传给 IO Actor 或 Compute Task。Worker 以 `ContextVar` 绑定本次配置。`remote_call()` 沿用父任务的同一份配置，跨进程时显式传递。退出、异常及取消时恢复上下文，不在 Actor 实例或模块全局缓存当前值。
 
 ### 4.2 恢复规则
 
@@ -265,6 +288,7 @@ flowchart LR
 | 注册事务未提交 | 没有可执行任务，原 ID 可以补交 |
 | 已提交，注册响应丢失 | 查状态或同 ID 补交，返回同一任务 |
 | 领取后崩溃，仍为 `ACCEPTED` | 租约到期后可重新领取。旧代次无法转为 `RUNNING` |
+| 派发前配置读取失败 | 存储暂不可用时只重试读取原 ID，受排队截止时间限制。确认引用缺失、跨服务或与原 Schema 不符时记 `FAILED / CONFIG_SNAPSHOT_INVALID` 并告警，不调用 Hook |
 | 已提交 `RUNNING`，无法证明业务是否执行 | 尝试核实执行或结果。不能确认时记录 `FAILED / OUTCOME_UNKNOWN`，告警并禁止自动重跑，即使可能尚未发出 Ray 调用 |
 | 业务已完成，结果写入暂时失败 | 持有结果时仅重试存储和终态提交。提交响应丢失先查数据库，禁止为补结果重跑脚本 |
 | 终态已提交，取结果时断线 | 按原 ID 重复读取，结果不变 |
@@ -275,6 +299,7 @@ flowchart LR
 ### 4.3 发布、停服与回收
 
 - 服务停止后拒绝新任务，已接收任务按原快照继续执行，原 ID 重放及查询继续可用。旧版本任务不能转到新版本。注册与停服、版本切换要有明确的事务先后顺序。
+- 配置热更新和回滚仅切换新请求的绑定。保护活动配置、在途执行、待核查任务和所有尚存执行记录引用的历史版本。结果或日志到期不删除配置版本。删除服务时先检查在途及待核查任务，再清理执行引用、解除活动绑定并按发布记录、配置历史、Revision 的顺序清理，去重标记不保留配置值。
 - 当前 [环境切换](src/pyscripts/repository.py) 会更新跟随标签的绑定。[环境回收](src/pyscripts/api.py) 当前先调用 `retire_profile` 再检查在途调用。改为排空前先检查已接收、执行中及待核查的任务，最终回收前再核验一次，避免旧任务还在队列时关掉其执行环境。
 - 删除服务前继续阻止删除在途和待核查任务。管理员明确删除服务时同步清理可读业务数据和日志，去重期内仅保留不可复用的 ID、归属、摘要、截止时间及识别旧路径所需的最小信息。原所有者查已删除任务返回 `410 / FAILED_PRECONDITION` 和 `TASK_DELETED`。同名服务重建也不得接管原 ID。
 
@@ -320,8 +345,8 @@ flowchart LR
 | 阶段 | 实施内容和主要位置 | 完成条件 |
 | --- | --- | --- |
 | 0 · 冻结契约 | `schemas.py`、公共 Proto、测试样例、错误码和 ID 规则 | 用同一个 demo 验证 REST 样例、生成 Stub 和旧同步调用 |
-| 1 · 原子登记 | `models.py`、`db.py`、`repository.py`，新增 `tasks/service.py`、`tasks/repository.py` | 空库和老库升级可重复，同 ID 竞争只有一条调用和一份输入，权限隔离通过 |
-| 2 · 后台执行与结果 | 新增 `tasks/dispatcher.py`、`tasks/payloads.py`，改 `api.py` 生命周期、`runtime/directory.py`、`loader.py`、`actor.py`、`compute.py`、`output.py`、`storage.py` | 离开请求后仍能执行，重启恢复排队，租约过期不重复派发，IO 和 Compute 都能持久化两种表示 |
+| 1 · 原子登记 | `models.py`、`db.py`、`repository.py`，新增 `tasks/service.py`、`tasks/repository.py`，复用 Config 已有的版本表和 `config_version_id` 迁移 | 空库和老库升级可重复，同 ID 竞争只有一条调用和一份输入，三项版本绑定一致，权限隔离通过 |
+| 2 · 后台执行与结果 | 新增 `tasks/dispatcher.py`、`tasks/payloads.py`，改 `api.py` 生命周期、`runtime/directory.py`、`loader.py`、`actor.py`、`compute.py`、`output.py`、`storage.py` | 断线后继续执行，重启按原配置恢复排队，租约过期不重复派发，IO 和 Compute 都能持久化两种表示 |
 | 3 · REST | 新增 `tasks/rest.py` 并在 `api.py` 注册，补 `schemas.py` 和 OpenAPI | 注册、查状态、取结果及重复提交均通过，覆盖真实断线 |
 | 4 · gRPC | 新增 `contracts/task_api.py`、`grpc_gateway/tasks.py`，更新 `builder.py`、`registry.py`、`server.py` 及契约下载 | 存量与新契约均能编译，强类型 Stub 跑通三项操作，旧任务跨版本可读 |
 | 5 · 生命周期与运维 | `config.py`、`.env.example`、保留策略、服务删除、环境回收、`deploy/`、健康检查及监控 | 孤儿对象可清理，停服和升级不丢任务，异常执行可定位，完成回滚演练 |
@@ -339,6 +364,8 @@ flowchart LR
 | 在提交前、提交后响应前、取结果中途分别断开 | 用原 ID 查询或补交可恢复。gRPC deadline 到期和 HTTP 连接断开均不取消后台任务 |
 | 领取前、领取后、派发后、结果写入时杀进程 | 已知未派发可恢复，可能已派发不重跑，过期代次无法写入，持久化失败不假报成功 |
 | 排队时切换代码和运行环境，随后停服及重启 | 旧任务仍使用原快照，原 gRPC Stub 可回读，新 ID 遵循新配置或被拒绝 |
+| 注册与配置更新并发，排队时回滚，再跨进程调用 | REST、gRPC 各自只观察到完整版本组合。原 ID 重放与恢复不换配置，子任务继承原版本，新任务使用新版本 |
+| 无 Config、快照损坏、旧版本仍有引用 | 无配置任务正常运行，损坏时不执行脚本、不读默认值，引用中的版本不能被清理 |
 | 双协议交叉读取，日期、Bytes、ArrowTable、嵌套结构、空值边界和超限 | 业务值一致，单协议接口无越权读取，错误格式和错误方法明确拒绝，状态轮询不读取大对象 |
 | 结果到期、日志保留数降至 1、服务删除重建、撤销 Token | 去重窗口内不重建任务，已撤销 Token 无法读写，过期不触发重算 |
 | 关闭新任务入口，回归旧 REST 和同步 gRPC | 原有 Proto、路由、状态、取消和日志行为保持兼容 |

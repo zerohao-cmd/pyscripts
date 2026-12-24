@@ -8,7 +8,6 @@ import logging
 import secrets
 import urllib.parse
 import uuid
-from anyio import CancelScope
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
@@ -16,25 +15,33 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
+from anyio import CancelScope
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pyscripts import config_api
+from pyscripts import service_config as configs
 from pyscripts.api_tokens import bearer_token, hash_api_token, issue_api_token
 from pyscripts.auth import AdminAuth, hash_admin_password, verify_admin_password
 from pyscripts.config import Settings, get_settings
 from pyscripts.contracts import ProtoContractPublisher
 from pyscripts.contracts.builder import ContractBuildError
-from pyscripts.contracts.validation import ContractValidationError, decode_value, encode_value
+from pyscripts.contracts.validation import (
+    ContractValidationError,
+    decode_value,
+    encode_value,
+)
 from pyscripts.db import (
     create_engine,
     create_schema,
     create_session_factory,
     session_scope,
 )
+from pyscripts.git_source import GitArtifactBuilder, GitSourceError
 from pyscripts.grpc_gateway.registry import GrpcRouteRegistry
 from pyscripts.grpc_gateway.server import (
     GrpcGateway,
@@ -50,8 +57,14 @@ from pyscripts.interface_metadata import (
     parse_artifact_interface,
     parse_artifact_project,
 )
-from pyscripts.git_source import GitArtifactBuilder, GitSourceError
-from pyscripts.models import InvocationStatus, RuntimeProfileStatus, ServiceStatus
+from pyscripts.models import (
+    InvocationStatus,
+    Revision,
+    RuntimeLabel,
+    RuntimeProfileStatus,
+    ServiceConfigVersion,
+    ServiceStatus,
+)
 from pyscripts.repository import (
     InvalidTransitionError,
     NotFoundError,
@@ -67,6 +80,12 @@ from pyscripts.runtime.profiles import (
     RuntimeProfileValidationError,
     validate_project_compatibility,
 )
+from pyscripts.runtime.worker_pools import (
+    UnknownWorkerPoolError,
+    WorkerPoolCatalog,
+    WorkerPoolDiscoveryError,
+    create_worker_pool_catalog,
+)
 from pyscripts.schemas import (
     ActorPoolStatusResponse,
     AdminLoginRequest,
@@ -74,8 +93,8 @@ from pyscripts.schemas import (
     AdminSessionResponse,
     ApiTokenResponse,
     ContractResponse,
-    CreatedApiTokenResponse,
     CreateApiTokenRequest,
+    CreatedApiTokenResponse,
     CreateRevisionRequest,
     CreateRuntimeLabelRequest,
     CreateRuntimeProfileVersionRequest,
@@ -89,24 +108,18 @@ from pyscripts.schemas import (
     InvocationResponse,
     PublicEndpointResponse,
     PublicServiceResponse,
+    ResolvedRevisionRequest,
     RevisionDetailResponse,
     RevisionInterfaceSpec,
     RevisionResponse,
-    ResolvedRevisionRequest,
     RuntimeLabelResponse,
     RuntimeProfileVersionResponse,
     ServiceDetailResponse,
     ServiceResponse,
-    UpdateServiceRequest,
     UpdateEndpointInvocationPolicyRequest,
-    WorkerPoolResponse,
+    UpdateServiceRequest,
     WebhookConfigResponse,
-)
-from pyscripts.runtime.worker_pools import (
-    UnknownWorkerPoolError,
-    WorkerPoolCatalog,
-    WorkerPoolDiscoveryError,
-    create_worker_pool_catalog,
+    WorkerPoolResponse,
 )
 from pyscripts.storage import (
     ArtifactStore,
@@ -231,6 +244,7 @@ def create_app(
             await engine.dispose()
 
     app = FastAPI(title="pyscripts", version="0.1.0", lifespan=lifespan)
+    config_api.install(app)
     app.state.settings = app_settings
     app.state.admin_auth = AdminAuth(app_settings)
 
@@ -268,7 +282,10 @@ def create_app(
                     content={"detail": "administrator login required"},
                 )
             request.state.admin = admin_session
-        return await call_next(request)
+        response = await call_next(request)
+        if request.url.path.startswith("/admin/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.post("/auth/login", response_model=AdminSessionResponse)
     async def login(
@@ -744,6 +761,7 @@ def create_app(
         response_model=RuntimeProfileVersionResponse,
     )
     async def activate_runtime_version(
+        request: Request,
         version_id: uuid.UUID,
         session: SessionDependency,
     ) -> RuntimeProfileVersionResponse:
@@ -751,7 +769,9 @@ def create_app(
             async with session.begin():
                 activated, old, old_references = await PlatformRepository(
                     session
-                ).activate_runtime_profile(version_id)
+                ).activate_runtime_profile(
+                    version_id, actor=request.state.admin.username
+                )
         except NotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
         except InvalidTransitionError as error:
@@ -802,17 +822,70 @@ def create_app(
             raise HTTPException(
                 status_code=409, detail="service name already exists"
             ) from error
-        return ServiceResponse.model_validate(service)
+        return await service_response(session, service)
+
+    async def service_response(session: AsyncSession, service: Any) -> ServiceResponse:
+        result = ServiceResponse.model_validate(service)
+        if service.active_config_version_id:
+            result.active_config_version = await session.scalar(
+                select(ServiceConfigVersion.version).where(
+                    ServiceConfigVersion.service_id == service.id,
+                    ServiceConfigVersion.id == service.active_config_version_id,
+                )
+            )
+        result.config_pending = service.id in await configs.pending_services(
+            session, [service]
+        )
+        return result
 
     @app.get("/admin/services", response_model=list[ServiceResponse])
     async def list_services(
         session: SessionDependency,
     ) -> list[ServiceResponse]:
         services = await PlatformRepository(session).list_services()
-        return [ServiceResponse.model_validate(service) for service in services]
+        ids = [
+            s.active_config_version_id for s in services if s.active_config_version_id
+        ]
+        numbers = (
+            dict(
+                (
+                    await session.execute(
+                        select(
+                            ServiceConfigVersion.id, ServiceConfigVersion.version
+                        ).where(ServiceConfigVersion.id.in_(ids))
+                    )
+                ).all()
+            )
+            if ids
+            else {}
+        )
+        waiting = await configs.pending_services(session, services)
+        return [
+            ServiceResponse.model_validate(service).model_copy(
+                update={
+                    "active_config_version": numbers.get(
+                        service.active_config_version_id
+                    ),
+                    "config_pending": service.id in waiting,
+                }
+            )
+            for service in services
+        ]
 
-    def revision_detail_response(revision: Any) -> RevisionDetailResponse:
+    async def revision_response(
+        session: AsyncSession, revision: Any
+    ) -> RevisionResponse:
+        service = await PlatformRepository(session).get_service(revision.service_id)
+        active = await configs.active_config(session, service)
+        return RevisionResponse.model_validate(revision).model_copy(
+            update=configs.revision_status(revision, active)
+        )
+
+    def revision_detail_response(
+        revision: Any, active: ServiceConfigVersion | None
+    ) -> RevisionDetailResponse:
         return RevisionDetailResponse(
+            **configs.revision_status(revision, active),
             id=revision.id,
             service_id=revision.service_id,
             revision=revision.revision,
@@ -858,15 +931,25 @@ def create_app(
         )
         for endpoint in endpoints:
             endpoint["log_retention_count"] = retention_counts[endpoint["id"]]
+        active = await configs.active_config(session, service)
         active_revision_response = (
-            revision_detail_response(active_revision)
+            revision_detail_response(active_revision, active)
             if active_revision is not None
             else None
         )
         if active_revision_response is not None:
             active_revision_response.endpoints = endpoints
         return ServiceDetailResponse(
-            **ServiceResponse.model_validate(service).model_dump(),
+            **ServiceResponse.model_validate(service).model_dump(
+                exclude={"active_config_version", "config_pending"}
+            ),
+            active_config_version=active.version if active else None,
+            config_pending=any(
+                r.status.value == "READY"
+                and configs.compare(r, active)["config_status"]
+                in ("PENDING", "REMOVAL_PENDING")
+                for r in revisions
+            ),
             revision_count=len(revisions),
             active_revision=active_revision_response,
             endpoints=endpoints,
@@ -905,6 +988,7 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(error)) from error
         except InvalidTransitionError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
+        configs.evict_service(service_id)
         await app.state.grpc_routes.refresh(app.state.session_factory)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -998,12 +1082,18 @@ def create_app(
             revisions = await PlatformRepository(session).list_revisions(service_id)
         except NotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
-        return [revision_detail_response(revision) for revision in revisions]
+        service = await PlatformRepository(session).get_service(service_id)
+        active = await configs.active_config(session, service)
+        return [revision_detail_response(revision, active) for revision in revisions]
 
     def invocation_response(record: Any) -> InvocationListItemResponse:
         invocation = record.invocation
         return InvocationListItemResponse(
             id=invocation.id,
+            config_version_id=record.execution.config_version_id
+            if record.execution
+            else None,
+            config_version=record.config_version,
             service_id=invocation.service_id,
             service=record.service_name,
             revision_id=invocation.revision_id,
@@ -1165,6 +1255,7 @@ def create_app(
         source_body: ResolvedRevisionRequest,
         runtime_profile: RuntimeProfileRecord | None,
         session: AsyncSession,
+        actor: str,
     ) -> Revision:
         async with session.begin():
             previous_contract = await PlatformRepository(session).get_latest_contract(
@@ -1233,6 +1324,18 @@ def create_app(
         stored_body = source_body.model_copy(update={"artifact_uri": stored_uri})
         async with session.begin():
             repository = PlatformRepository(session)
+            # Publication and environment switches lock the label before the service.
+            if runtime_profile:
+                current = await session.scalar(
+                    select(RuntimeLabel.active_version_id)
+                    .where(RuntimeLabel.id == runtime_profile.label.id)
+                    .with_for_update(read=True)
+                )
+                if current != runtime_profile.version.id:
+                    raise InvalidTransitionError(
+                        "runtime changed during discovery; retry publication"
+                    )
+            service = await repository.lock_service(service_id)
             contract_id = None
             if published is not None:
                 contract = await repository.register_contract(service_id, published)
@@ -1243,11 +1346,15 @@ def create_app(
                 contract_id,
                 runtime_profile,
             )
-            service = await repository.get_service(service_id)
-            if service.status != ServiceStatus.STOPPED:
+            active = await configs.active_config(session, service)
+            if (
+                service.status != ServiceStatus.STOPPED
+                and configs.revision_status(revision, active)["can_activate"]
+            ):
                 revision = await repository.activate_revision(
                     service_id,
                     revision.id,
+                    actor=actor,
                 )
         await app.state.grpc_routes.refresh(app.state.session_factory)
         return revision
@@ -1255,6 +1362,7 @@ def create_app(
     async def sync_git_revision_unlocked(
         service_id: uuid.UUID,
         session: AsyncSession,
+        actor: str,
     ) -> RevisionResponse:
         artifact = None
         try:
@@ -1280,7 +1388,7 @@ def create_app(
                     artifact.revision,
                 )
                 if existing is not None:
-                    return RevisionResponse.model_validate(existing)
+                    return await revision_response(session, existing)
                 runtime_profile = await resolve_revision_profile(
                     repository,
                     project,
@@ -1296,12 +1404,15 @@ def create_app(
                 artifact_uri=source_uri,
                 artifact_digest=artifact.digest,
                 endpoints=interface.endpoints,
+                config_class=interface.config_class,
+                config_schema=interface.config_schema,
                 grpc_contract=interface.grpc_contract,
                 runtime_profile=interface.runtime_profile,
                 requires_python=interface.requires_python,
                 dependencies=interface.dependencies,
             )
             revision = await persist_resolved_revision(
+                actor=actor,
                 service_id=service_id,
                 service_name=service_name,
                 source_body=source_body,
@@ -1328,15 +1439,16 @@ def create_app(
         finally:
             if artifact is not None:
                 artifact.cleanup()
-        return RevisionResponse.model_validate(revision)
+        return await revision_response(session, revision)
 
     async def synchronize_git_revision(
         service_id: uuid.UUID,
         session: AsyncSession,
+        actor: str = "system",
     ) -> RevisionResponse:
         lock = app.state.service_sync_locks.setdefault(service_id, asyncio.Lock())
         async with lock:
-            return await sync_git_revision_unlocked(service_id, session)
+            return await sync_git_revision_unlocked(service_id, session, actor)
 
     @app.post(
         "/admin/services/{service_id}/revisions",
@@ -1344,10 +1456,13 @@ def create_app(
         status_code=status.HTTP_201_CREATED,
     )
     async def sync_git_revision(
+        request: Request,
         service_id: uuid.UUID,
         session: SessionDependency,
     ) -> RevisionResponse:
-        return await synchronize_git_revision(service_id, session)
+        return await synchronize_git_revision(
+            service_id, session, request.state.admin.username
+        )
 
     async def run_webhook_sync(service_id: uuid.UUID) -> None:
         async with app.state.session_factory() as sync_session:
@@ -1446,11 +1561,13 @@ def create_app(
         include_in_schema=False,
     )
     async def import_revision_artifact(
+        request: Request,
         service_id: uuid.UUID,
         body: CreateRevisionRequest,
         session: SessionDependency,
     ) -> RevisionResponse:
         try:
+            actor = request.state.admin.username
             source_uri = app.state.artifact_store.distribution_uri(body.artifact_uri)
             async with session.begin():
                 service = await PlatformRepository(session).get_service(service_id)
@@ -1475,12 +1592,15 @@ def create_app(
                 **body.model_dump(exclude={"artifact_uri"}),
                 artifact_uri=source_uri,
                 endpoints=interface.endpoints,
+                config_class=interface.config_class,
+                config_schema=interface.config_schema,
                 grpc_contract=interface.grpc_contract,
                 runtime_profile=interface.runtime_profile,
                 requires_python=interface.requires_python,
                 dependencies=interface.dependencies,
             )
             revision = await persist_resolved_revision(
+                actor=actor,
                 service_id=service_id,
                 service_name=service_name,
                 source_body=source_body,
@@ -1499,13 +1619,14 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(error)) from error
         except IntegrityError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
-        return RevisionResponse.model_validate(revision)
+        return await revision_response(session, revision)
 
     @app.post(
         "/admin/services/{service_id}/revisions/{revision_id}/activate",
         response_model=RevisionResponse,
     )
     async def activate_revision(
+        request: Request,
         service_id: uuid.UUID,
         revision_id: uuid.UUID,
         session: SessionDependency,
@@ -1513,14 +1634,14 @@ def create_app(
         try:
             async with session.begin():
                 revision = await PlatformRepository(session).activate_revision(
-                    service_id, revision_id
+                    service_id, revision_id, actor=request.state.admin.username
                 )
         except NotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
         except InvalidTransitionError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         await app.state.grpc_routes.refresh(app.state.session_factory)
-        return RevisionResponse.model_validate(revision)
+        return await revision_response(session, revision)
 
     @app.post("/admin/services/{service_id}/stop", response_model=ServiceResponse)
     async def stop_service(
@@ -1535,7 +1656,7 @@ def create_app(
         except InvalidTransitionError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         await app.state.grpc_routes.refresh(app.state.session_factory)
-        return ServiceResponse.model_validate(service)
+        return await service_response(session, service)
 
     @app.post("/admin/services/{service_id}/start", response_model=ServiceResponse)
     async def start_service(
@@ -1550,7 +1671,7 @@ def create_app(
         except InvalidTransitionError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         await app.state.grpc_routes.refresh(app.state.session_factory)
-        return ServiceResponse.model_validate(service)
+        return await service_response(session, service)
 
     async def ensure_contract_artifacts(
         bundle: Any,
@@ -1907,6 +2028,7 @@ def create_app(
                     params = decode_value(params, endpoint.request_schema)
                 except ContractValidationError as error:
                     raise HTTPException(status_code=422, detail=error.detail()) from error
+                target = await repository.bind_config(target)
                 invocation = await repository.begin_invocation(
                     target,
                     transport="REST",

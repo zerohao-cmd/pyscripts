@@ -10,6 +10,8 @@ import {
   type JSX,
 } from "solid-js";
 
+import { ServiceConfigPanel } from "./ServiceConfigPanel";
+import { needsConfig } from "./serviceConfig";
 import { ApiError, api } from "./api";
 import { Icon, type IconName } from "./icons";
 import { latestRuntimeVersion, runtimeVersionInput } from "./runtimeProfiles";
@@ -644,7 +646,7 @@ const RuntimeProfileModal: Component<{
 const PublishRevisionModal: Component<{
   service: Service;
   onClose: () => void;
-  onPublished: () => void;
+  onPublished: (revision: Revision) => void;
 }> = (props) => {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
@@ -654,8 +656,7 @@ const PublishRevisionModal: Component<{
     setBusy(true);
     setError("");
     try {
-      await api.createRevision(props.service.id);
-      props.onPublished();
+      props.onPublished(await api.createRevision(props.service.id));
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -672,7 +673,7 @@ const PublishRevisionModal: Component<{
         </div>
         <div class="banner">
           <strong>上线前校验</strong>
-          <span>自动读取 pyproject.toml 并完成兼容性校验；运行中的服务自动切换，已停止服务只生成 READY revision。</span>
+          <span>平台会检查环境和配置。缺少生产值、移除全部配置或服务已停止时，新版本等待手动激活。</span>
         </div>
         <Show when={error()}><div class="form-error">{error()}</div></Show>
         <footer class="modal__footer">
@@ -728,6 +729,8 @@ const InvocationLogModal: Component<{
       <div class="invocation-log-meta">
         <div><span>状态</span><StatusBadge value={props.invocation.status} /></div>
         <div><span>调用方式</span><strong class="mono">{props.invocation.transport === "GRPC" ? "gRPC" : (props.invocation.transport ?? "未知")}</strong></div>
+        <div><span>代码与环境</span><code>{props.invocation.revision} · {props.invocation.runtime_profile}</code></div>
+        <div><span>配置 {props.invocation.config_version && "V" + props.invocation.config_version}</span><code>{props.invocation.config_version_id ?? "未使用配置"}</code></div>
         <div><span>Request ID</span><code>{props.invocation.id}</code></div>
         <div><span>耗时</span><strong class="mono">{duration(props.invocation)}</strong></div>
         <div><span>输出大小</span><strong class="mono">{props.invocation.log_bytes} B</strong></div>
@@ -808,6 +811,13 @@ const AdminConsole: Component<{
   const [tokenBusy, setTokenBusy] = createSignal(false);
   const [selectedId, setSelectedId] = createSignal<string>("");
   const [serviceDetail, setServiceDetail] = createSignal<ServiceDetail | null>(null);
+  const [configTarget, setConfigTarget] = createSignal<string | null>(null);
+  const [configDirty, setConfigDirty] = createSignal(false);
+  const leaveConfig = () => {
+    if (configDirty() && !window.confirm("放弃未保存的生产配置修改？")) return false;
+    setConfigTarget(null);
+    return true;
+  };
   const [revisions, setRevisions] = createSignal<Revision[]>([]);
   const [invocations, setInvocations] = createSignal<Invocation[]>([]);
   const [serviceInvocations, setServiceInvocations] = createSignal<Invocation[]>([]);
@@ -864,12 +874,14 @@ const AdminConsole: Component<{
       api.revisions(service.id),
       api.serviceInvocations(service.id, 50),
     ]);
+    if (service.id !== selectedId()) return;
     setServiceDetail(nextDetail);
     setRevisions(nextRevisions);
     setServiceInvocations(nextInvocations);
     if (service.status === "ACTIVE") {
       try {
-        setContract(await api.contract(service.name));
+        const nextContract = await api.contract(service.name);
+        if (service.id === selectedId()) setContract(nextContract);
       } catch (error) {
         if (error instanceof ApiError && error.status === 404) setContract(null);
         else throw error;
@@ -933,7 +945,9 @@ const AdminConsole: Component<{
   onMount(() => void load());
 
   const selectService = (service: Service) => {
+    if (!leaveConfig()) return;
     setSelectedId(service.id);
+    setRevisions([]);
     setView("services");
   };
 
@@ -983,6 +997,7 @@ const AdminConsole: Component<{
       notify(`已激活 ${revision.revision}`);
       await load(true);
     } catch (error) {
+      if (error instanceof ApiError && error.code?.startsWith("CONFIG_")) setConfigTarget(revision.id);
       notify(errorMessage(error), "danger");
     }
   };
@@ -1007,6 +1022,9 @@ const AdminConsole: Component<{
       notify(`${service.name} 已启动`);
       await load(true);
     } catch (error) {
+      if (error instanceof ApiError && error.code === "CONFIG_NOT_READY" && !configDirty()) {
+        setConfigTarget(service.active_revision_id ?? "");
+      }
       notify(errorMessage(error), "danger");
     }
   };
@@ -1015,7 +1033,7 @@ const AdminConsole: Component<{
     const service = selectedService();
     if (!service) return;
     const confirmation = window.prompt(
-      `删除服务会同时删除其 Revision、契约、调用记录和日志，且无法恢复。\n请输入服务名 ${service.name} 确认删除：`,
+      `删除服务会同时删除其 Revision、配置历史、发布记录、契约、调用记录和日志，且无法恢复。\n请输入服务名 ${service.name} 确认删除：`,
     );
     if (confirmation === null) return;
     if (confirmation !== service.name) {
@@ -1110,7 +1128,7 @@ const AdminConsole: Component<{
         <div class="brand"><span class="brand__mark">PS</span><div><strong>pyscripts</strong><span>runtime console</span></div></div>
         <nav class="side-nav" aria-label="主导航">
           <For each={navItems}>{(item) => (
-            <button classList={{ "side-nav__item": true, "is-active": view() === item.id }} onClick={() => setView(item.id)}>
+            <button classList={{ "side-nav__item": true, "is-active": view() === item.id }} onClick={() => { if (item.id !== view() && leaveConfig()) setView(item.id); }}>
               <Icon name={item.icon} /><span>{item.label}</span>
             </button>
           )}</For>
@@ -1129,11 +1147,11 @@ const AdminConsole: Component<{
             <a class="button button--outline" href="/api-docs">API 文档</a>
             <button class="icon-button" classList={{ "is-spinning": refreshing() }} onClick={() => void load(true)} aria-label="刷新数据" title="刷新数据"><Icon name="refresh" /></button>
             <Show when={view() === "profiles"}><button class="button button--primary" onClick={() => openRuntimeModal()}><Icon name="plus" />创建环境</button></Show>
-            <Show when={view() !== "profiles" && view() !== "tokens"}><button class="button button--primary" onClick={() => setShowCreateService(true)}><Icon name="plus" />注册服务</button></Show>
+            <Show when={view() !== "profiles" && view() !== "tokens"}><button class="button button--primary" onClick={() => { if (leaveConfig()) setShowCreateService(true); }}><Icon name="plus" />注册服务</button></Show>
           </div>
         </header>
 
-        <Show when={pageError()}><div class="banner banner--danger"><strong>无法加载控制面数据</strong><span>{pageError()}</span><button onClick={() => void load()}>重试</button></div></Show>
+        <Show when={pageError()}><div class="banner banner--danger"><strong>无法加载控制面数据</strong><span>{pageError()}</span><button onClick={() => void load(true)}>重试</button></div></Show>
         <Show when={workerPoolError()}><div class="banner banner--danger"><strong>Worker 类型暂不可用</strong><span>{workerPoolError()}</span><button onClick={() => void load(true)}>重试</button></div></Show>
         <Show when={!loading()} fallback={<div class="loading-grid"><For each={[1, 2, 3, 4]}>{() => <div class="skeleton-card" />}</For></div>}>
           <Show when={view() === "overview"}>
@@ -1147,7 +1165,7 @@ const AdminConsole: Component<{
             <section class="overview-grid">
               <article class="panel panel--services">
                 <header class="panel__header"><div><span class="eyebrow">SERVICES</span><h2>服务状态</h2></div><button class="text-button" onClick={() => setView("services")}>查看全部 <Icon name="chevron" size={15} /></button></header>
-                <Show when={services().length > 0} fallback={<EmptyState icon="server" title="还没有服务" detail="注册第一个 Git 脚本服务开始发布。" action={<button class="button button--primary button--small" onClick={() => setShowCreateService(true)}>注册服务</button>} />}>
+                <Show when={services().length > 0} fallback={<EmptyState icon="server" title="还没有服务" detail="注册第一个 Git 脚本服务开始发布。" action={<button class="button button--primary button--small" onClick={() => { if (leaveConfig()) setShowCreateService(true); }}>注册服务</button>} />}>
                   <div class="service-list">
                     <For each={services().slice(0, 8)}>{(service) => (
                       <button class="service-row" onClick={() => selectService(service)}>
@@ -1172,13 +1190,13 @@ const AdminConsole: Component<{
           <Show when={view() === "services"}>
             <section class="services-workbench">
               <aside class="service-rail">
-                <div class="service-rail__header"><span>{services().length} SERVICES</span><button class="icon-button icon-button--small" onClick={() => setShowCreateService(true)} aria-label="注册服务"><Icon name="plus" size={16} /></button></div>
+                <div class="service-rail__header"><span>{services().length} SERVICES</span><button class="icon-button icon-button--small" onClick={() => { if (leaveConfig()) setShowCreateService(true); }} aria-label="注册服务"><Icon name="plus" size={16} /></button></div>
                 <Show when={services().length > 0} fallback={<EmptyState icon="server" title="服务列表为空" detail="先注册一个服务。" />}>
                   <For each={services()}>{(service) => (
-                    <button classList={{ "service-card": true, "is-selected": selectedId() === service.id }} onClick={() => setSelectedId(service.id)}>
+                    <button classList={{ "service-card": true, "is-selected": selectedId() === service.id }} onClick={() => { if (service.id !== selectedId()) selectService(service); }}>
                       <span class="service-card__top"><strong>{service.name}</strong><span classList={{ "health-dot": true, "is-online": service.status === "ACTIVE" }} /></span>
                       <span class="mono">{shortId(service.active_revision_id, 15)}</span>
-                      <small>{service.tracking_mode}</small>
+                      <small>{service.tracking_mode} {service.config_pending && "· 配置待处理"}</small>
                     </button>
                   )}</For>
                 </Show>
@@ -1194,11 +1212,22 @@ const AdminConsole: Component<{
                           <Show when={service.status === "ACTIVE"}><button class="button button--danger" onClick={() => void stop()}><Icon name="stop" />停止</button></Show>
                           <Show when={service.status === "STOPPED" && service.active_revision_id}><button class="button button--primary" onClick={() => void start()}><Icon name="start" />启动</button></Show>
                           <button class="button button--outline" onClick={() => setShowServiceSettings(true)}><Icon name="settings" />设置</button>
-                          <Show when={service.status !== "ACTIVE"}><button class="button button--danger" onClick={() => void removeService()}><Icon name="trash" />删除</button></Show>
-                          <button class="button button--primary" onClick={() => setShowPublish(true)}><Icon name="rocket" />同步并发布</button>
+                          <Show when={service.status !== "ACTIVE"}><button class="button button--danger" onClick={() => { if (leaveConfig()) void removeService(); }}><Icon name="trash" />删除</button></Show>
+                          <button class="button button--primary" onClick={() => { if (leaveConfig()) setShowPublish(true); }}><Icon name="rocket" />同步并发布</button>
                         </div>
                       </header>
 
+                      <nav class="config-tabs" aria-label="服务详情">
+                        <button aria-pressed={configTarget() === null} onClick={leaveConfig}>概览</button>
+                        <button aria-pressed={configTarget() !== null} onClick={() => {
+                          if (configTarget() === null) setConfigTarget("");
+                        }}>配置 {service.active_config_version && "V" + service.active_config_version}
+                          <Show when={revisions().some(r => r.status === "READY" && needsConfig(r.config_status))}>
+                            <small>有版本待处理</small>
+                          </Show>
+                        </button>
+                      </nav>
+                      <Show when={configTarget() === null}>
                       <div class="detail-strip">
                         <div><span>跟踪方式</span><strong>{service.tracking_mode}{service.tracking_mode === "poll" && service.check_interval_seconds ? ` · ${service.check_interval_seconds}s` : ""}</strong></div>
                         <div><span>Git 分支</span><strong class="mono">{service.git_branch ?? "默认分支"}</strong></div>
@@ -1231,7 +1260,7 @@ const AdminConsole: Component<{
 
                       <section class="detail-section">
                         <header class="section-heading"><div><span class="eyebrow">REVISIONS</span><h3>发布历史</h3></div><span>{revisions().length} 个版本</span></header>
-                        <Show when={revisions().length > 0} fallback={<EmptyState icon="box" title="还没有 revision" detail="同步 Git 并通过校验后会自动创建并上线。" />}>
+                        <Show when={revisions().length > 0} fallback={<EmptyState icon="box" title="还没有 revision" detail="同步 Git 后，平台会发现接口和配置字段。" />}>
                           <div class="revision-list">
                             <For each={revisions()}>{(item) => (
                               <article class="revision-row">
@@ -1240,7 +1269,15 @@ const AdminConsole: Component<{
                                 <div class="revision-row__runtime"><span>runtime</span><strong class="mono">{item.runtime_profile}</strong></div>
                                 <div class="revision-row__endpoints"><span>{item.endpoints.length}</span> endpoints</div>
                                 <StatusBadge value={item.status} />
-                                <Show when={item.status === "READY"}><button class="button button--small button--outline" onClick={() => void activate(item)}>激活</button></Show>
+                                <Show when={item.status === "READY"}>
+                                  <Show when={needsConfig(item.config_status)} fallback={
+                                    <button class="button button--small button--outline" onClick={() => void activate(item)}>激活</button>
+                                  }>
+                                    <button class="button button--small button--outline" onClick={() => setConfigTarget(item.id)}>
+                                      {item.config_status === "PENDING" ? "去配置 · " + item.missing_fields.length : "确认移除"}
+                                    </button>
+                                  </Show>
+                                </Show>
                               </article>
                             )}</For>
                           </div>
@@ -1268,8 +1305,14 @@ const AdminConsole: Component<{
                           <InvocationTable invocations={serviceInvocations()} compact onSelect={(item) => void openInvocation(item)} />
                         </article>
                       </section>
+                      </Show>
                     </>
                   )}
+                </Show>
+                <Show when={configTarget() !== null && selectedService()?.id} keyed>
+                  {(_serviceId) => <ServiceConfigPanel service={selectedService()!} revisions={revisions()}
+                    target={configTarget() ?? ""} onDirty={setConfigDirty}
+                    onSaved={async () => { notify("已更新服务发布记录"); await load(true); }} />}
                 </Show>
               </div>
             </section>
@@ -1362,7 +1405,16 @@ const AdminConsole: Component<{
 
       <Show when={showCreateService()}><CreateServiceModal onClose={() => setShowCreateService(false)} onCreated={(service) => { setShowCreateService(false); setSelectedId(service.id); setView("services"); notify(`${service.name} 已注册`); void load(true); }} /></Show>
       <Show when={showServiceSettings() && selectedService()} keyed>{(service) => <ServiceSettingsModal service={service} onClose={() => setShowServiceSettings(false)} onUpdated={(updated) => { setShowServiceSettings(false); setServiceDetail(updated); setServices((items) => items.map((item) => item.id === updated.id ? updated : item)); notify(`${updated.name} 设置已保存`); void load(true); }} />}</Show>
-      <Show when={showPublish() && selectedService()} keyed>{(service) => <PublishRevisionModal service={service} onClose={() => setShowPublish(false)} onPublished={() => { setShowPublish(false); notify(service.status === "STOPPED" ? "Git revision 已发布，服务仍保持停止" : "Git revision 已构建并上线"); void load(true); }} />}</Show>
+      <Show when={showPublish() && selectedService()} keyed>{(service) => <PublishRevisionModal service={service} onClose={() => setShowPublish(false)} onPublished={(revision) => {
+        setShowPublish(false);
+        if (needsConfig(revision.config_status) && revision.status === "READY" && selectedId() === service.id) {
+          setConfigTarget(revision.id);
+          notify(revision.config_status === "PENDING" ? "已构建，请补齐生产配置" : "已构建，请确认是否移除配置");
+        } else {
+          notify(service.status === "STOPPED" ? "服务仍保持停止" : revision.status === "ACTIVE" ? "此版本已上线" : "已构建，尚未激活");
+        }
+        void load(true);
+      }} />}</Show>
       <Show when={selectedRuntime()} keyed>{(selected) => <RuntimeProfileDetailModal label={selected.label} profile={selected.profile} onClose={() => setSelectedRuntimeId("")} onCreateVersion={() => openRuntimeModal(selected.label, selected.profile)} />}</Show>
       <Show when={showRuntimeModal()}><RuntimeProfileModal label={runtimeModalLabel()} sourceProfile={runtimeModalSource()} workerPools={workerPools()} onClose={() => setShowRuntimeModal(false)} onCreated={(profile) => { setShowRuntimeModal(false); notify(profile.status === "FAILED" ? `${profile.profile_ref} 校验失败` : `${profile.profile_ref} 已通过校验`, profile.status === "FAILED" ? "danger" : "success"); void load(true); }} /></Show>
       <Show when={selectedInvocation()} keyed>{(invocation) => <InvocationLogModal invocation={invocation} logs={invocationLogs()} loading={invocationLogsLoading()} error={invocationLogsError()} onClose={() => setSelectedInvocation(null)} />}</Show>

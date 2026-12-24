@@ -212,3 +212,68 @@ def test_cancel_io_cascades_to_compute(ray_runtime, tmp_path):
     time.sleep(3.2)
     assert not finished.exists()
     ray.kill(actor)
+
+
+def test_concurrent_configs_follow_io_and_compute_children(ray_runtime, tmp_path):
+    from sc_hook._config import ConfigSnapshot
+
+    artifact = tmp_path / "configured.zip"
+    with zipfile.ZipFile(artifact, "w") as archive:
+        archive.writestr(
+            "pipeline.py",
+            """
+import asyncio
+from sc_hook import hook, config, IOType, Int32
+
+@config
+class Settings:
+    n: int = 999
+
+settings = Settings()
+
+@hook(io_types=[IOType.Inner])
+def compute(value: Int32) -> Int32:
+    return value + settings.n
+
+@hook(io_types=[IOType.Inner])
+async def child(value: Int32) -> Int32:
+    await asyncio.sleep(0.03)
+    return await compute.remote_call(value + settings.n)
+
+@hook(io_types=[IOType.Rest])
+async def run(value: Int32) -> Int32:
+    result = await child.remote_call(value + settings.n)
+    return result + settings.n
+""",
+        )
+    digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    manifest = [
+        {
+            "id": name,
+            "task_type": "compute" if name == "compute" else "io",
+            "entrypoint": f"pipeline:{name}",
+            "io_type": ["rest" if name == "run" else "inner"],
+        }
+        for name in ["run", "child", "compute"]
+    ]
+    actor = UnifiedActor.remote("configured", str(tmp_path / "actor"), 3, 5)
+    pending = []
+    for n in [1, 7, -2]:
+        lease = ray.get(actor.try_reserve.remote(str(n), "io", "configured", "r1"))
+        assert lease
+        pending.append(
+            actor.execute.remote(
+                lease,
+                "run",
+                {"request_id": str(n)},
+                {"value": 1},
+                artifact.as_uri(),
+                digest,
+                manifest,
+                config_snapshot=ConfigSnapshot(
+                    str(n), "pipeline:Settings", (("n", n),)
+                ),
+            )
+        )
+    outcomes = ray.get(pending, timeout=30)
+    assert [item.value for item in outcomes] == [5, 29, -7]

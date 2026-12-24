@@ -7,6 +7,7 @@ from typing import Any
 
 import ray
 from sc_hook import RemoteFunc
+from sc_hook._config import ConfigSnapshot
 
 from pyscripts.runtime.admission import AdmissionController
 from pyscripts.runtime.compute import ComputeTask
@@ -31,6 +32,7 @@ class ActorRemoteCallBackend:
         service: str,
         revision: str,
         context: dict[str, Any],
+        config_snapshot: ConfigSnapshot | None = None,
         artifact_uri: str,
         artifact_digest: str,
         endpoint_manifest: list[dict[str, Any]],
@@ -51,6 +53,7 @@ class ActorRemoteCallBackend:
         self.service = service
         self.revision = revision
         self.context = context
+        self.config_snapshot = config_snapshot
         self.artifact_uri = artifact_uri
         self.artifact_digest = artifact_digest
         self.endpoint_manifest = endpoint_manifest
@@ -107,6 +110,7 @@ class ActorRemoteCallBackend:
                 endpoints=self.endpoints,
                 capture=True,
                 remote_call_backend=child_backend,
+                config_snapshot=self.config_snapshot,
             )
         else:
             async with self.slots:
@@ -136,6 +140,7 @@ class ActorRemoteCallBackend:
                     revision=self.revision,
                     endpoint_id=definition.id,
                     context=child_context,
+                    config_snapshot=self.config_snapshot,
                     payload=payload,
                     artifact_uri=self.artifact_uri,
                     artifact_digest=self.artifact_digest,
@@ -170,6 +175,7 @@ class ActorRemoteCallBackend:
             service=self.service,
             revision=self.revision,
             context=context,
+            config_snapshot=self.config_snapshot,
             artifact_uri=self.artifact_uri,
             artifact_digest=self.artifact_digest,
             endpoint_manifest=self.endpoint_manifest,
@@ -251,6 +257,7 @@ class UnifiedActor:
         artifact_uri: str,
         artifact_digest: str,
         endpoint_manifest: list[dict[str, Any]],
+        config_snapshot: ConfigSnapshot | None = None,
     ) -> Any:
         lease = await self.admission.start(lease_id)
         task = asyncio.current_task()
@@ -275,6 +282,7 @@ class UnifiedActor:
                 service=lease.service,
                 revision=lease.revision,
                 context=dict(context),
+                config_snapshot=config_snapshot,
                 artifact_uri=artifact_uri,
                 artifact_digest=artifact_digest,
                 endpoint_manifest=endpoint_manifest,
@@ -299,6 +307,7 @@ class UnifiedActor:
                 endpoints=endpoints,
                 capture=True,
                 remote_call_backend=backend,
+                config_snapshot=config_snapshot,
             )
         finally:
             self._executions.pop(lease_id, None)
@@ -313,6 +322,7 @@ class UnifiedActor:
         artifact_uri: str,
         artifact_digest: str,
         endpoint_manifest: list[dict[str, Any]],
+        config_snapshot: ConfigSnapshot | None = None,
     ) -> Any:
         lease = await self.admission.start(lease_id)
         task = asyncio.current_task()
@@ -337,6 +347,7 @@ class UnifiedActor:
                 service=lease.service,
                 revision=lease.revision,
                 context=dict(context),
+                config_snapshot=config_snapshot,
                 artifact_uri=artifact_uri,
                 artifact_digest=artifact_digest,
                 endpoint_manifest=endpoint_manifest,
@@ -361,6 +372,7 @@ class UnifiedActor:
                 endpoints=endpoints,
                 capture=True,
                 remote_call_backend=backend,
+                config_snapshot=config_snapshot,
             )
         finally:
             self._executions.pop(lease_id, None)

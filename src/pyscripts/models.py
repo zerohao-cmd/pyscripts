@@ -101,6 +101,15 @@ class Service(Base):
     status: Mapped[ServiceStatus] = mapped_column(
         Enum(ServiceStatus, native_enum=False), default=ServiceStatus.REGISTERED
     )
+    active_config_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey(
+            "service_config_versions.id",
+            use_alter=True,
+            name="fk_service_active_config",
+            ondelete="RESTRICT",
+        ),
+        index=True,
+    )
     active_revision_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), nullable=True
     )
@@ -371,6 +380,49 @@ class Invocation(Base):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ServiceConfigVersion(Base):
+    __tablename__ = "service_config_versions"
+    __table_args__ = (UniqueConstraint("service_id", "version"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    service_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("services.id"))
+    version: Mapped[int]
+    revision_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("revisions.id"))
+    config_schema_digest: Mapped[str] = mapped_column(String(64))
+    values: Mapped[dict[str, Any]] = mapped_column(JSON_VALUE)
+    source: Mapped[str] = mapped_column(String(32))
+    restored_from_id: Mapped[uuid.UUID | None]
+    created_by: Mapped[str] = mapped_column(String(256))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
+class ServiceRelease(Base):
+    """Immutable binding, including the environment before a tracking label moves."""
+
+    __tablename__ = "service_releases"
+    __table_args__ = (UniqueConstraint("service_id", "version"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    service_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("services.id"))
+    version: Mapped[int]
+    revision_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("revisions.id"))
+    runtime_profile_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("runtime_profile_versions.id", ondelete="RESTRICT")
+    )
+    runtime_profile: Mapped[str] = mapped_column(String(256))
+    config_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("service_config_versions.id", ondelete="RESTRICT")
+    )
+    source: Mapped[str] = mapped_column(String(32))
+    restored_from_id: Mapped[uuid.UUID | None]
+    created_by: Mapped[str] = mapped_column(String(256))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class InvocationExecution(Base):
     __tablename__ = "invocation_executions"
     __table_args__ = (
@@ -388,6 +440,9 @@ class InvocationExecution(Base):
         ForeignKey("runtime_profile_versions.id", ondelete="RESTRICT"),
         nullable=True,
         index=True,
+    )
+    config_version_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("service_config_versions.id", ondelete="RESTRICT"), index=True
     )
     runtime_profile_ref: Mapped[str] = mapped_column(String(256))
     environment_digest: Mapped[str | None] = mapped_column(

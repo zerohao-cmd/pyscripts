@@ -1,3 +1,4 @@
+from ._config import CAPABILITIES, SDK_VERSION, ConfigContextError, config
 from .datatype import (
     ArrowTable,
     Bigint,
@@ -34,10 +35,13 @@ from .hook import (
 )
 
 __all__ = [
+    "CAPABILITIES",
+    "SDK_VERSION",
     "ArrowTable",
     "Bigint",
     "Bool",
     "Bytes",
+    "ConfigContextError",
     "Date",
     "Datetime",
     "DatetimeTz",
@@ -61,6 +65,7 @@ __all__ = [
     "TaskType",
     "Uint32",
     "Uint64",
+    "config",
     "hook",
     "to_schema",
     "use_remote_call_backend",

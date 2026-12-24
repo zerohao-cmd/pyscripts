@@ -10,6 +10,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from sc_hook._config import check_schema
 
 SERVICE_NAME = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 PROTO_FULL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
@@ -345,6 +346,10 @@ class CreateRevisionRequest(BaseModel):
 class RevisionInterfaceSpec(BaseModel):
     endpoints: list[EndpointSpec] = Field(min_length=1)
     grpc_contract: GrpcContractSpec | None = None
+    config_class: str | None = None
+    config_schema: dict[str, dict[str, Literal["str", "int"]]] = Field(
+        default_factory=dict
+    )
     runtime_profile: str
     requires_python: str
     dependencies: list[str] = Field(default_factory=list)
@@ -395,6 +400,14 @@ class RevisionInterfaceSpec(BaseModel):
 
     @model_validator(mode="after")
     def require_contract_for_grpc(self) -> RevisionInterfaceSpec:
+        if self.config_class is not None or self.config_schema:
+            if not self.config_class or not ENTRYPOINT.fullmatch(self.config_class):
+                raise ValueError("config must be a module-level class")
+            if any(set(item) != {"type"} for item in self.config_schema.values()):
+                raise ValueError("invalid config field declaration")
+            check_schema(
+                {key: item["type"] for key, item in self.config_schema.items()}
+            )
         legacy_grpc = [endpoint for endpoint in self.endpoints if endpoint.grpc]
         generated_grpc = [
             endpoint
@@ -438,6 +451,10 @@ class RevisionInterfaceSpec(BaseModel):
 class ResolvedRevisionRequest(CreateRevisionRequest):
     endpoints: list[EndpointSpec] = Field(min_length=1)
     grpc_contract: GrpcContractSpec | None = None
+    config_class: str | None = None
+    config_schema: dict[str, dict[str, Literal["str", "int"]]] = Field(
+        default_factory=dict
+    )
     runtime_profile: str
     requires_python: str
     dependencies: list[str] = Field(default_factory=list)
@@ -447,6 +464,8 @@ class ResolvedRevisionRequest(CreateRevisionRequest):
         RevisionInterfaceSpec(
             endpoints=self.endpoints,
             grpc_contract=self.grpc_contract,
+            config_class=self.config_class,
+            config_schema=self.config_schema,
             runtime_profile=self.runtime_profile,
             requires_python=self.requires_python,
             dependencies=self.dependencies,
@@ -635,6 +654,9 @@ class ServiceResponse(BaseModel):
     check_interval_seconds: int | None
     status: str
     active_revision_id: uuid.UUID | None
+    active_config_version_id: uuid.UUID | None = None
+    active_config_version: int | None = None
+    config_pending: bool = False
     webhook_enabled: bool = False
     created_at: datetime
     updated_at: datetime
@@ -643,6 +665,11 @@ class ServiceResponse(BaseModel):
 
 
 class RevisionResponse(BaseModel):
+    config_status: Literal["NOT_REQUIRED", "PENDING", "REMOVAL_PENDING", "COMPLETE"] = (
+        "NOT_REQUIRED"
+    )
+    missing_fields: list[str] = Field(default_factory=list)
+    can_activate: bool = False
     id: uuid.UUID
     service_id: uuid.UUID
     revision: str
@@ -652,14 +679,9 @@ class RevisionResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
-class RevisionDetailResponse(BaseModel):
-    id: uuid.UUID
-    service_id: uuid.UUID
-    revision: str
+class RevisionDetailResponse(RevisionResponse):
     artifact_uri: str
     artifact_digest: str
-    runtime_profile: str
-    status: str
     endpoints: list[dict[str, Any]]
     created_at: datetime
     activated_at: datetime | None
@@ -678,6 +700,8 @@ class WebhookConfigResponse(BaseModel):
 
 
 class InvocationListItemResponse(BaseModel):
+    config_version_id: uuid.UUID | None = None
+    config_version: int | None = None
     id: uuid.UUID
     service_id: uuid.UUID
     service: str

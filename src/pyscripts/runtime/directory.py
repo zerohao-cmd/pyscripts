@@ -219,6 +219,11 @@ class ProfilePoolScheduler:
             artifact_uri,
             target.artifact_digest,
             target.endpoint_manifest,
+            **(
+                {"config_snapshot": target.config_snapshot}
+                if target.config_snapshot
+                else {}
+            ),
         )
         try:
             return self._outcome(await reference)
@@ -266,6 +271,11 @@ class ProfilePoolScheduler:
             artifact_uri,
             target.artifact_digest,
             target.endpoint_manifest,
+            **(
+                {"config_snapshot": target.config_snapshot}
+                if target.config_snapshot
+                else {}
+            ),
         )
         try:
             result = await reference
@@ -440,6 +450,7 @@ class ProfilePoolScheduler:
                     if item["id"] == target.endpoint_id
                 ],
                 include_metadata=True,
+                config_snapshot=target.config_snapshot,
                 capture=True,
                 invocation_log_max_bytes=self.settings.invocation_log_max_bytes,
                 invocation_log_chunk_bytes=self.settings.invocation_log_chunk_bytes,
@@ -634,7 +645,10 @@ class ProfilePoolScheduler:
         digest = hashlib.sha256(runtime_profile.encode("utf-8")).hexdigest()[:20]
         return (
             f"pyscripts-runtime-{digest}-{replica}",
-            *(f"pyscripts-runtime-v{version}-{digest}-{replica}" for version in range(2, 9)),
+            *(
+                f"pyscripts-runtime-v{version}-{digest}-{replica}"
+                for version in range(2, 10)
+            ),
         )
 
     async def _create_actor_replica(
@@ -1080,6 +1094,6 @@ class ProfilePoolScheduler:
     @staticmethod
     def _actor_name(runtime_profile: str, replica: int) -> str:
         digest = hashlib.sha256(runtime_profile.encode("utf-8")).hexdigest()[:20]
-        # V9 adds per-lease cancellation of RUNNING IO and its child tasks.
+        # V10 carries invocation-scoped service config across IO and Compute.
         # Older actors may finish in-flight work before they are reclaimed.
-        return f"pyscripts-runtime-v9-{digest}-{replica}"
+        return f"pyscripts-runtime-v10-{digest}-{replica}"

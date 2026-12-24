@@ -18,6 +18,49 @@ async def calculate(a: Int32, b: Int32) -> Int32:
     return await add.remote_call(a, b)
 ```
 
+## Service configuration
+
+Version 0.2 adds `@config`. Use one plain class per service and declare each
+field as `str` or `int`. Create an instance at import time and read fields only
+while a Hook runs. Read-only instances follow the invocation across nested calls.
+
+```python
+from sc_hook import Int32, IOType, String, config, hook
+
+
+@config
+class Settings:
+    prefix: str = "TEST-"
+    width: int = 4
+
+
+settings = Settings()
+
+
+@hook(io_types=[IOType.Rest, IOType.Grpc])
+def label(number: Int32) -> String:
+    return settings.prefix + str(number).zfill(settings.width)
+```
+
+In a separate local test, explicitly enable defaults or supply overrides.
+
+```python
+from sc_hook.testing import use_test_config
+from service import Settings, label
+
+with use_test_config(Settings):
+    assert label(42) == "TEST-0042"
+
+with use_test_config(Settings, prefix="", width=3):
+    assert label(42) == "042"
+```
+
+Without a bound invocation or test scope, a field read raises `ConfigContextError`.
+Test scopes are disabled during platform discovery, module loading and execution.
+Production values are required in the service console. Keep secrets out of both
+the defaults and the console. If configuration lives in a separate module,
+import it at module scope or include it in `[tool.pyscript].modules`.
+
 ## `remote_call`
 
 `RemoteFunc.remote_call()` is asynchronous and may only be used while a

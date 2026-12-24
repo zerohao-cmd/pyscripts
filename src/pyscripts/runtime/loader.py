@@ -25,15 +25,16 @@ from typing import Any, Literal
 
 from google.protobuf import descriptor_pool
 from sc_hook import RemoteCallBackend, RemoteFunc, use_remote_call_backend
+from sc_hook._config import ConfigSnapshot, execution_config
 
+from pyscripts.runtime.output import ExecutionOutcome, capture_output
 from pyscripts.runtime.protobuf import (
     GrpcCodec,
     GrpcEndpointDefinition,
-    load_grpc_codecs,
     generated_request_arguments,
     generated_response_value,
+    load_grpc_codecs,
 )
-from pyscripts.runtime.output import ExecutionOutcome, capture_output
 
 TaskType = Literal["io", "compute"]
 VersionState = Literal["LOADING", "READY", "DRAINING"]
@@ -318,6 +319,7 @@ class VersionedRuntime:
                 if self._load_tasks.get(key) is asyncio.current_task():
                     self._load_tasks.pop(key, None)
 
+    @execution_config(None, "")
     def _load_version(
         self,
         service: str,
@@ -436,6 +438,7 @@ class VersionedRuntime:
         endpoints: list[EndpointDefinition],
         capture: bool = False,
         remote_call_backend: RemoteCallBackend | None = None,
+        config_snapshot: ConfigSnapshot | None = None,
     ) -> Any:
         loaded = await self.ensure_loaded(
             service,
@@ -461,7 +464,7 @@ class VersionedRuntime:
                 if remote_call_backend is not None
                 else nullcontext()
             )
-            with backend_scope:
+            with backend_scope, execution_config(config_snapshot, loaded.module_prefix):
                 return await invoke(
                     task_type,
                     runner,
@@ -485,6 +488,7 @@ class VersionedRuntime:
         endpoints: list[EndpointDefinition],
         capture: bool = False,
         remote_call_backend: RemoteCallBackend | None = None,
+        config_snapshot: ConfigSnapshot | None = None,
     ) -> bytes | ExecutionOutcome:
         loaded = await self.ensure_loaded(
             service,
@@ -515,7 +519,7 @@ class VersionedRuntime:
                 if remote_call_backend is not None
                 else nullcontext()
             )
-            with backend_scope:
+            with backend_scope, execution_config(config_snapshot, loaded.module_prefix):
                 if endpoint.grpc.generated:
                     result = await invoke(
                         task_type,

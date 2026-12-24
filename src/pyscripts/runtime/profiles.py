@@ -14,6 +14,7 @@ from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import Version
+from sc_hook import SDK_VERSION
 
 from pyscripts.config import Settings
 from pyscripts.ray_client import ensure_ray
@@ -58,9 +59,9 @@ def validate_project_compatibility(
         name = canonicalize_name(requirement.name)
         # The Hook API is shipped by the platform as a Ray job-level module,
         # not installed separately into every user Runtime Label.
-        if name == "pyscripts-hook":
-            continue
-        version = installed.get(name)
+        version = (
+            Version(SDK_VERSION) if name == "pyscripts-hook" else installed.get(name)
+        )
         if version is None:
             errors.append(f"{requirement.name} is not installed")
         elif requirement.specifier and version not in requirement.specifier:
