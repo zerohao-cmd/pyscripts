@@ -39,8 +39,6 @@ def test_native_gateway_serves_http_ui_and_grpc(
         "PYSCRIPTS_DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path / 'test.db'}",
         "PYSCRIPTS_AUTO_CREATE_SCHEMA": "true",
         "PYSCRIPTS_PUBLIC_BASE_URL": f"http://127.0.0.1:{http_port}",
-        "PYSCRIPTS_ADMIN_SESSION_SECRET": "native-test-session-secret-at-least-32-characters",
-        "PYSCRIPTS_ADMIN_COOKIE_SECURE": "false",
         "PYSCRIPTS_OBJECT_STORE_ENABLED": "false",
         "PYSCRIPTS_RAY_ADDRESS": "local",
         "PYSCRIPTS_RAY_USE_LABEL_SELECTOR": "false",

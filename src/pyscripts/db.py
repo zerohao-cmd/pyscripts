@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import (
 
 from pyscripts.config import Settings
 from pyscripts.models import (
+    AdminSession,
     Base,
     Revision,
     RevisionRuntimeProfile,
@@ -42,6 +43,20 @@ async def create_schema(engine: AsyncEngine) -> None:
 
 def _create_and_upgrade_schema(connection: Connection) -> None:
     Base.metadata.create_all(connection)
+    session_columns = {
+        column["name"] for column in inspect(connection).get_columns("admin_sessions")
+    }
+    # Pre-upgrade cookies cannot be revalidated. Do not touch admin_users or
+    # business API tokens. Reuse SQLAlchemy's timestamp and binary dialect types.
+    for name in ("recheck_at", "oidc_credentials"):
+        if name not in session_columns:
+            column = AdminSession.__table__.c[name]
+            sql_type = column.type.compile(dialect=connection.dialect)
+            connection.exec_driver_sql(
+                f"ALTER TABLE admin_sessions ADD COLUMN {name} {sql_type}"
+            )
+            connection.exec_driver_sql(f"DELETE FROM admin_sessions WHERE {name} IS NULL")
+
     service_columns = {
         column["name"] for column in inspect(connection).get_columns("services")
     }

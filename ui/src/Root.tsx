@@ -49,8 +49,38 @@ const AdminGate: Component = () => {
     setSession(null);
     setNotice("管理会话已失效，请重新登录。");
   };
+  // Avoid resetting open forms on a successful check. A different account in
+  // another tab must mount a fresh console with no data from the previous user.
+  let pending = false;
+  const refresh = async () => {
+    const active = session();
+    if (!active || document.hidden || pending) return;
+    pending = true;
+    try {
+      const current = await api.session();
+      if (session() === active && current.user_id !== active.user_id) setSession(current);
+    } catch (reason) {
+      if (session() !== active) return;
+      if (reason instanceof ApiError && reason.status === 401) {
+        unauthorize();
+      } else if (reason instanceof ApiError && reason.status === 503) {
+        setSession(null);
+        setEnabled(false);
+        setError("暂时无法复查管理权限，请稍后重新检查。");
+      }
+    } finally {
+      pending = false;
+    }
+  };
   onMount(async () => {
     api.setUnauthorizedHandler(unauthorize);
+    const interval = window.setInterval(refresh, 60_000);
+    document.addEventListener("visibilitychange", refresh);
+    onCleanup(() => {
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", refresh);
+      api.setUnauthorizedHandler();
+    });
     try {
       const provider = await api.providers();
       if (!provider.oidc) {
@@ -68,7 +98,6 @@ const AdminGate: Component = () => {
       setChecking(false);
     }
   });
-  onCleanup(() => api.setUnauthorizedHandler());
 
   const logout = async () => {
     await api.logout();

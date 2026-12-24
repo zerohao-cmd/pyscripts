@@ -19,7 +19,7 @@
 
 连接远程 Ray 时，按集群要求单独注入 `RAY_AUTH_MODE` 和 `RAY_AUTH_TOKEN`。KubeRay 从集群 Secret 提供认证信息。
 
-数据库连接地址和分项密码二选一。启用对象存储时填写 Bucket 和端点，配置相应凭据。管理登录需要五个标为“管理必填”的字段。
+数据库连接地址和分项密码二选一。启用对象存储时填写 Bucket 和端点，配置相应凭据。管理登录只涉及 Web 根地址和四个 OIDC 字段。请将管理员组设为 Authentik 中的实际组名。
 
 ## PostgreSQL
 
@@ -91,18 +91,18 @@
 
 ## 管理端和 Webhook
 
+首次启动网关时自动生成会话密钥并保存在数据库中。Cookie 名称固定为 `pyscripts_admin_session`，
+根据 Web 根地址自动选择是否设置 Secure。管理会话最长 8 小时，期间自动刷新令牌，每 5 分钟复查管理员组权限。
+这些行为无需配置。升级和失效规则见[部署指南](README.md#authentik-登录)。
+
 | 字段 | 代码默认值 | 用途 |
 | --- | --- | --- |
 | `PYSCRIPTS_PUBLIC_BASE_URL` | 未设置 | **管理必填**。管理端浏览器实际访问的根地址，用于 Authentik 回调和 Git Webhook，须包含协议及端口（如有）。 |
 | `PYSCRIPTS_WEBHOOK_MAX_BODY_BYTES` | `1048576` | Git Webhook 请求体的最大字节数，默认 1048576（1MiB）。 |
 | `PYSCRIPTS_OIDC_ISSUER` | 未设置 | **管理必填**。Authentik OIDC 的 HTTPS Issuer，须与发现文档完全一致，保留末尾斜杠。 |
 | `PYSCRIPTS_OIDC_CLIENT_ID` | 未设置 | **管理必填**。Authentik 为管理控制台分配的 OIDC 客户端 ID。 |
-| `PYSCRIPTS_OIDC_CLIENT_SECRET` | 未设置 | **管理必填**。Authentik 机密客户端的 OIDC 客户端密钥，仅供网关交换授权码。 |
-| `PYSCRIPTS_OIDC_ADMIN_GROUP` | `pyscripts-admin` | 允许进入管理控制台的 Authentik 组名，与 ID Token 的 groups 声明精确匹配。 |
-| `PYSCRIPTS_ADMIN_SESSION_SECRET` | 未设置 | **管理必填**。管理会话密钥，至少 32 字节，使用独立的随机值。变更后全部会话失效。 |
-| `PYSCRIPTS_ADMIN_SESSION_TTL_SECONDS` | `28800` | 管理会话有效期，单位秒，最少 300 秒，默认 8 小时。 |
-| `PYSCRIPTS_ADMIN_COOKIE_NAME` | `pyscripts_admin_session` | 管理端 Cookie 名称，多个平台共用一个域名时应使用不同名称。 |
-| `PYSCRIPTS_ADMIN_COOKIE_SECURE` | `false` | 启用后 Cookie 仅通过 HTTPS 发送。HTTP 管理入口应关闭，HTTPS 入口自动启用。 |
+| `PYSCRIPTS_OIDC_CLIENT_SECRET` | 未设置 | **管理必填**。Authentik 机密客户端的 OIDC 客户端密钥，仅供网关交换授权码、刷新和撤销令牌。 |
+| `PYSCRIPTS_OIDC_ADMIN_GROUP` | `pyscripts-admin` | 允许进入管理控制台的 Authentik 组名，须与 ID Token 和 UserInfo 的 groups 声明精确匹配。 |
 
 ## 对象存储
 

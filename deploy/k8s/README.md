@@ -26,8 +26,8 @@
 修改远程值或更新 Secret 后需重启网关。Ray 认证 Token 继续由 KubeRay 单独注入。
 
 管理端只支持 [Authentik 登录](../README.md#authentik-登录)。填写 `PYSCRIPTS_PUBLIC_BASE_URL`、
-`PYSCRIPTS_OIDC_*` 和 `PYSCRIPTS_ADMIN_SESSION_SECRET` 后，在 Authentik 登记精确的回调地址。
-内网 HTTP 入口保留 `PYSCRIPTS_ADMIN_COOKIE_SECURE=false`，HTTPS 入口自动启用 Secure。
+四个 `PYSCRIPTS_OIDC_*` 字段后，在 Authentik 登记精确的回调地址，并确认 UserInfo 包含组名。
+首次启动网关时自动生成并持久化会话密钥。HTTPS 入口自动启用 Secure。
 
 网关镜像为 `192.168.0.11:15000/pyscripts/gateway:0.1.1`。
 修改镜像地址、资源预算、Worker 上限、外部依赖和入口域名后再应用。

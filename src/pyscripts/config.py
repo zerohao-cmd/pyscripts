@@ -106,10 +106,6 @@ class Settings(BaseSettings):
     oidc_client_id: str | None = None
     oidc_client_secret: SecretStr | None = None
     oidc_admin_group: str = "pyscripts-admin"
-    admin_session_secret: SecretStr | None = None
-    admin_session_ttl_seconds: int = Field(default=8 * 60 * 60, ge=300)
-    admin_cookie_name: str = "pyscripts_admin_session"
-    admin_cookie_secure: bool = False
 
     object_store_enabled: bool = False
     object_store_endpoint_url: str | None = None

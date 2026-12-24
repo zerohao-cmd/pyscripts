@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import secrets
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
@@ -16,7 +18,10 @@ import jwt
 
 from pyscripts.config import Settings
 
+logger = logging.getLogger(__name__)
+
 LOGIN_TTL = 300
+REFRESH_AHEAD = 90
 CALLBACK_PATH = "/auth/oidc/callback"
 
 
@@ -32,6 +37,8 @@ class AccessDenied(Exception):
 class Login:
     token_endpoint: str
     jwks_uri: str
+    userinfo_endpoint: str
+    revocation_endpoint: str
     state: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     nonce: str = field(default_factory=lambda: secrets.token_urlsafe(32))
     verifier: str = field(default_factory=lambda: secrets.token_urlsafe(64))
@@ -43,6 +50,61 @@ class Identity:
     subject: str
     username: str
     email: str | None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class Credentials:
+    userinfo_endpoint: str
+    access_token: str
+    expires_at: int | None
+
+    # Older encrypted sessions may only have an access token.
+    token_endpoint: str | None = None
+    revocation_endpoint: str | None = None
+    refresh_token: str | None = None
+    refresh_at: int | None = None
+
+    @classmethod
+    def from_tokens(
+        cls, source: Login | Credentials, tokens: dict[str, Any]
+    ) -> Credentials:
+        access = _string(tokens.get("access_token"), 128 * 1024)
+        if (
+            not access.isascii()
+            or _string(tokens.get("token_type")).lower() != "bearer"
+        ):
+            raise InvalidLogin()
+        refresh = tokens.get("refresh_token")
+        if refresh is not None:
+            refresh = _string(refresh, 128 * 1024)
+        if isinstance(source, Credentials) and (
+            not refresh or refresh == source.refresh_token
+        ):
+            # This provider is configured for single-use refresh tokens.
+            raise InvalidLogin()
+        lifetime = tokens.get("expires_in")
+        if type(lifetime) is not int or not 0 < lifetime <= 2**31:
+            raise InvalidLogin()
+        expires = int(time.time()) + lifetime
+        return cls(
+            userinfo_endpoint=source.userinfo_endpoint,
+            access_token=access,
+            expires_at=expires,
+            token_endpoint=source.token_endpoint,
+            revocation_endpoint=source.revocation_endpoint,
+            refresh_token=refresh,
+            refresh_at=expires - min(REFRESH_AHEAD, lifetime // 4) if refresh else None,
+        )
+
+    @property
+    def refresh_due(self) -> bool:
+        return self.refresh_at is not None and self.refresh_at <= time.time()
+
+    def next_check(self, now: datetime, interval: timedelta) -> datetime:
+        due = self.refresh_at or self.expires_at
+        if due is None:
+            return now + interval
+        return min(now + interval, datetime.fromtimestamp(due, UTC))
 
 
 def _string(value: object, limit: int = 2048) -> str:
@@ -99,9 +161,7 @@ class Authentik:
             _string(self.client_id)
             _string(self.group)
             if self._secret and self._secret.get_secret_value().strip():
-                self.configured = not (
-                    settings.admin_cookie_secure and self.origin.startswith("http:")
-                )
+                self.configured = True
         except ValueError:
             # Keep business endpoints available even when admin setup is incomplete.
             self.configured = False
@@ -113,10 +173,21 @@ class Authentik:
         if metadata.get("issuer") != self.issuer:
             raise InvalidLogin()
         # Only send the client secret to the configured Authentik host.
-        for key in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
+        for key in (
+            "authorization_endpoint",
+            "token_endpoint",
+            "jwks_uri",
+            "userinfo_endpoint",
+            "revocation_endpoint",
+        ):
             if _origin(metadata.get(key)) != self.provider_origin:
                 raise InvalidLogin()
-        login = Login(metadata["token_endpoint"], metadata["jwks_uri"])
+        login = Login(
+            metadata["token_endpoint"],
+            metadata["jwks_uri"],
+            metadata["userinfo_endpoint"],
+            metadata["revocation_endpoint"],
+        )
         challenge = (
             base64.urlsafe_b64encode(
                 hashlib.sha256(login.verifier.encode("ascii")).digest()
@@ -129,7 +200,7 @@ class Authentik:
                 "response_type": "code",
                 "client_id": self.client_id,
                 "redirect_uri": self.redirect_uri,
-                "scope": "openid profile email",
+                "scope": "openid profile email offline_access",
                 "state": login.state,
                 "nonce": login.nonce,
                 "code_challenge": challenge,
@@ -155,7 +226,7 @@ class Authentik:
             raise InvalidLogin()
         return login
 
-    async def exchange(self, login: Login, code: str) -> Identity:
+    async def exchange(self, login: Login, code: str) -> tuple[Identity, Credentials]:
         assert self._secret is not None
         async with httpx.AsyncClient(timeout=8) as client:
             tokens = _json(
@@ -175,7 +246,89 @@ class Authentik:
             # Read fresh keys at sign-in so an Authentik signing-key rotation
             # never requires restarting the gateway.
             keys = _json(await client.get(login.jwks_uri)).get("keys")
-        return self._verify(encoded, keys, login.nonce)
+        identity = self._verify(encoded, keys, login.nonce)
+        return identity, Credentials.from_tokens(login, tokens)
+
+    async def refresh(self, current: Credentials) -> Credentials:
+        assert self._secret is not None
+        endpoint = current.token_endpoint
+        if (
+            not endpoint
+            or _origin(endpoint) != self.provider_origin
+            or not current.refresh_token
+        ):
+            raise InvalidLogin()
+        async with httpx.AsyncClient(timeout=8) as client:
+            response = await client.post(
+                endpoint,
+                data={
+                    "client_id": self.client_id,
+                    "client_secret": self._secret.get_secret_value(),
+                    "grant_type": "refresh_token",
+                    "refresh_token": current.refresh_token,
+                },
+            )
+            if response.status_code in (400, 401, 403):
+                raise AccessDenied()
+            # Only consume the OAuth tokens. Re-authorize against UserInfo
+            # and the original verified subject before accepting any request.
+            return Credentials.from_tokens(current, _json(response))
+
+    async def revoke(self, credentials: Credentials) -> None:
+        """Best effort after local deletion. Never follow redirects with tokens."""
+        endpoint = credentials.revocation_endpoint
+        if not endpoint or _origin(endpoint) != self.provider_origin:
+            return
+        assert self._secret is not None
+        async with httpx.AsyncClient(timeout=3) as client:
+            for hint, token in (
+                ("refresh_token", credentials.refresh_token),
+                ("access_token", credentials.access_token),
+            ):
+                if not token:
+                    continue
+                try:
+                    response = await client.post(
+                        endpoint,
+                        data={
+                            "client_id": self.client_id,
+                            "client_secret": self._secret.get_secret_value(),
+                            "token_type_hint": hint,
+                            "token": token,
+                        },
+                    )
+                    response.raise_for_status()
+                except httpx.HTTPError as exc:
+                    logger.warning(
+                        "OIDC revocation unavailable (%s)", type(exc).__name__
+                    )
+
+    async def recheck(self, credentials: Credentials, subject: str) -> None:
+        # Authentik evaluates the profile mapping against current memberships
+        # on UserInfo requests. Never trust cached access-token claims here.
+        if _origin(credentials.userinfo_endpoint) != self.provider_origin:
+            raise InvalidLogin()
+        async with httpx.AsyncClient(timeout=8) as client:
+            if (
+                credentials.expires_at is not None
+                and credentials.expires_at <= time.time()
+            ):
+                raise AccessDenied()
+            response = await client.get(
+                credentials.userinfo_endpoint,
+                headers={"Authorization": f"Bearer {credentials.access_token}"},
+            )
+            if response.status_code in (400, 401, 403):
+                raise AccessDenied()
+            claims = _json(response)
+        if claims.get("sub") != subject:
+            raise AccessDenied()
+        self._require_group(claims)
+
+    def _require_group(self, claims: dict[str, Any]) -> None:
+        groups = claims.get("groups")
+        if not isinstance(groups, list) or self.group not in groups:
+            raise AccessDenied()
 
     def _verify(self, encoded: str, keys: object, nonce: str) -> Identity:
         header = jwt.get_unverified_header(encoded)
@@ -209,9 +362,7 @@ class Authentik:
         ):
             raise InvalidLogin()
         subject = _string(claims["sub"], 255)
-        groups = claims.get("groups")
-        if not isinstance(groups, list) or self.group not in groups:
-            raise AccessDenied()
+        self._require_group(claims)
         username = _string(claims.get("preferred_username") or subject, 256)
         email = _string(claims["email"], 320) if claims.get("email") else None
         return Identity(subject, username, email)

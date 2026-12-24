@@ -2,30 +2,37 @@
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import hmac
+import json
 import logging
 import secrets
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
+from weakref import WeakValueDictionary
 
 import httpx
 import jwt
+from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette._utils import get_route_path
 
 from pyscripts.config import Settings
 from pyscripts.db import session_scope
-from pyscripts.models import AdminSession, AdminUser
+from pyscripts.models import AdminSession, AdminUser, WebSessionKey
 from pyscripts.oidc import (
     CALLBACK_PATH,
     LOGIN_TTL,
     AccessDenied,
     Authentik,
+    Credentials,
     Identity,
     InvalidLogin,
 )
@@ -33,31 +40,76 @@ from pyscripts.schemas import AdminSessionResponse
 
 logger = logging.getLogger(__name__)
 
+SESSION_COOKIE = "pyscripts_admin_session"
+SESSION_TTL = 8 * 60 * 60
+RECHECK_INTERVAL = timedelta(minutes=5)
+
+
+def _utc(value: datetime) -> datetime:
+    # SQLite drops timezone metadata on read.
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
 
 class AdminAuth:
     def __init__(self, settings: Settings):
         self.provider = Authentik(settings)
-        self.cookie = settings.admin_cookie_name
+        self.cookie = SESSION_COOKIE
         self.flow_cookie = self.cookie + "_oidc"
-        self.secure = settings.admin_cookie_secure or self.provider.origin.startswith(
-            "https:"
-        )
-        self.ttl = settings.admin_session_ttl_seconds
-        secret = settings.admin_session_secret
-        key = secret.get_secret_value().encode() if secret else b""
-        self.configured = self.provider.configured and len(key) >= 32
+        self.secure = self.provider.origin.startswith("https:")
+        self._key: bytes | None = None
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    async def initialize(self, session: AsyncSession) -> None:
+        # A concurrent startup may have inserted the singleton after our SELECT.
+        key = await session.get(WebSessionKey, 1)
+        if key is None:
+            insert = (
+                sqlite_insert
+                if session.get_bind().dialect.name == "sqlite"
+                else pg_insert
+            )
+            await session.execute(
+                insert(WebSessionKey)
+                .values(id=1, secret=secrets.token_bytes(32))
+                .on_conflict_do_nothing(index_elements=[WebSessionKey.id])
+            )
+            key = await session.get_one(WebSessionKey, 1)
+        if len(key.secret) != 32:
+            raise RuntimeError("Invalid database Web session key")
         # Session cookies are opaque. Rotate their namespace on any trust-policy change.
         policy = (
             f"{self.provider.issuer}\0{self.provider.client_id}\0"
             f"{self.provider.group}\0{self.provider.base}"
         )
-        self._key = hmac.digest(key, policy.encode(), "sha256")
+        self._key = hmac.digest(key.secret, policy.encode(), "sha256")
+
+    @property
+    def configured(self) -> bool:
+        return self.provider.configured and self._key is not None
+
+    def _cipher(self, token: str) -> Fernet:
+        # Restoring a DB dump alone must not reveal the provider credentials.
+        # The random browser cookie is never persisted by the gateway.
+        assert self._key is not None
+        key = hmac.digest(self._key, b"oidc\0" + token.encode(), "sha256")
+        return Fernet(base64.urlsafe_b64encode(key))
+
+    def _seal(self, token: str, credentials: Credentials) -> bytes:
+        return self._cipher(token).encrypt(json.dumps(asdict(credentials)).encode())
+
+    def _open(self, token: str, sealed: bytes) -> Credentials:
+        return Credentials(**json.loads(self._cipher(token).decrypt(sealed)))
 
     def digest(self, token: str) -> str:
+        assert self._key is not None
         return hmac.digest(self._key, token.encode(), "sha256").hex()
 
     async def issue(
-        self, session: AsyncSession, identity: Identity, previous: str
+        self,
+        session: AsyncSession,
+        identity: Identity,
+        credentials: Credentials,
+        previous: str,
     ) -> str:
         now = datetime.now(UTC)
         profile = {
@@ -85,7 +137,9 @@ class AdminAuth:
             AdminSession(
                 token_hash=self.digest(token),
                 user_id=user_id,
-                expires_at=now + timedelta(seconds=self.ttl),
+                expires_at=now + timedelta(seconds=SESSION_TTL),
+                recheck_at=credentials.next_check(now, RECHECK_INTERVAL),
+                oidc_credentials=self._seal(token, credentials),
             )
         )
         return token
@@ -94,27 +148,95 @@ class AdminAuth:
         token = request.cookies.get(self.cookie)
         if not token or len(token) != 43:
             return None
-        async with request.app.state.session_factory() as session:
-            row = (
-                await session.execute(
-                    select(AdminUser, AdminSession.expires_at)
-                    .join(AdminSession, AdminSession.user_id == AdminUser.id)
-                    .where(
-                        AdminSession.token_hash == self.digest(token),
-                        AdminSession.expires_at > datetime.now(UTC),
-                        AdminUser.issuer == self.provider.issuer,
+        digest = self.digest(token)
+        # Serialize concurrent requests from tabs sharing one cookie. The
+        # gateway runs one worker. Never hold a DB connection across OIDC I/O.
+        lock = self._locks.setdefault(digest, asyncio.Lock())
+        async with lock:
+            factory = request.app.state.session_factory
+            async with factory() as session:
+                row = (
+                    await session.execute(
+                        select(AdminUser, AdminSession)
+                        .join(AdminSession, AdminSession.user_id == AdminUser.id)
+                        .where(
+                            AdminSession.token_hash == digest,
+                            AdminSession.expires_at > datetime.now(UTC),
+                            AdminUser.issuer == self.provider.issuer,
+                        )
                     )
-                )
-            ).first()
-        if row is None:
-            return None
-        user, expires = row
+                ).first()
+            if row is None:
+                return None
+            user, saved = row
+            if _utc(saved.recheck_at) <= datetime.now(UTC):
+                try:
+                    credentials = self._open(token, saved.oidc_credentials)
+                    if credentials.refresh_due:
+                        credentials = await self.provider.refresh(credentials)
+                        # A successful rotation consumes the old refresh token.
+                        # Persist its replacement before UserInfo I/O, leaving
+                        # the check due until live membership is confirmed.
+                        if not await self._update_live(
+                            factory,
+                            digest,
+                            oidc_credentials=self._seal(token, credentials),
+                        ):
+                            await self.provider.revoke(credentials)
+                            return None
+                    await self.provider.recheck(credentials, user.subject)
+                except (AccessDenied, InvalidToken, ValueError, TypeError, KeyError):
+                    await self.revoke(factory, token)
+                    return None
+                if not await self._update_live(
+                    factory,
+                    digest,
+                    recheck_at=credentials.next_check(
+                        datetime.now(UTC), RECHECK_INTERVAL
+                    ),
+                ):
+                    return None
         return AdminSessionResponse(
             user_id=user.id,
             username=user.username,
             email=user.email,
-            expires_at=expires if expires.tzinfo else expires.replace(tzinfo=UTC),
+            expires_at=_utc(saved.expires_at),
         )
+
+    @staticmethod
+    async def _update_live(
+        factory: async_sessionmaker[AsyncSession],
+        digest: str,
+        **values: bytes | datetime,
+    ) -> bool:
+        # Logout or expiry during the network call takes precedence.
+        async with session_scope(factory) as session:
+            updated = await session.scalar(
+                update(AdminSession)
+                .where(
+                    AdminSession.token_hash == digest,
+                    AdminSession.expires_at > datetime.now(UTC),
+                )
+                .values(**values)
+                .returning(AdminSession.token_hash)
+            )
+        return updated is not None
+
+    async def revoke(
+        self, factory: async_sessionmaker[AsyncSession], token: str
+    ) -> None:
+        # Delete and commit first, even if the provider cannot be reached.
+        async with session_scope(factory) as session:
+            sealed = await session.scalar(
+                delete(AdminSession)
+                .where(AdminSession.token_hash == self.digest(token))
+                .returning(AdminSession.oidc_credentials)
+            )
+        if sealed is not None:
+            try:
+                await self.provider.revoke(self._open(token, sealed))
+            except (InvalidToken, ValueError, TypeError, KeyError):
+                logger.warning("Invalid OIDC credentials in revoked session")
 
 
 def install(app: FastAPI, settings: Settings) -> None:
@@ -140,11 +262,30 @@ def install(app: FastAPI, settings: Settings) -> None:
         ):
             response = JSONResponse({"detail": "Invalid request origin"}, 403)
         elif path.startswith("/admin/") or path == "/auth/session":
-            request.state.admin = await auth.lookup(request)
-            if request.state.admin is None:
-                response = JSONResponse({"detail": "administrator login required"}, 401)
+            try:
+                request.state.admin = await auth.lookup(request)
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "OIDC permission check unavailable (%s)", type(exc).__name__
+                )
+                response = JSONResponse(
+                    {"detail": "OIDC permission check unavailable"}, 503
+                )
             else:
-                response = await call_next(request)
+                if request.state.admin is None:
+                    response = JSONResponse(
+                        {"detail": "administrator login required"}, 401
+                    )
+                    if auth.cookie in request.cookies:
+                        response.delete_cookie(
+                            auth.cookie,
+                            path="/",
+                            secure=auth.secure,
+                            httponly=True,
+                            samesite="strict",
+                        )
+                else:
+                    response = await call_next(request)
         else:
             response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
@@ -194,10 +335,12 @@ def install(app: FastAPI, settings: Settings) -> None:
                 raise InvalidLogin()
             if "error" in params:
                 raise AccessDenied()
-            identity = await provider.exchange(pending, params.get("code", ""))
+            identity, credentials = await provider.exchange(
+                pending, params.get("code", "")
+            )
             async with session_scope(app.state.session_factory) as session:
                 token = await auth.issue(
-                    session, identity, request.cookies.get(auth.cookie, "")
+                    session, identity, credentials, request.cookies.get(auth.cookie, "")
                 )
         except AccessDenied:
             response = RedirectResponse("/?login_error=denied", 303)
@@ -212,7 +355,7 @@ def install(app: FastAPI, settings: Settings) -> None:
             response.set_cookie(
                 auth.cookie,
                 token,
-                max_age=auth.ttl,
+                max_age=SESSION_TTL,
                 path="/",
                 secure=auth.secure,
                 httponly=True,
@@ -236,12 +379,7 @@ def install(app: FastAPI, settings: Settings) -> None:
         provider.pending.pop(request.cookies.get(auth.flow_cookie, ""), None)
         token = request.cookies.get(auth.cookie)
         if token:
-            async with session_scope(app.state.session_factory) as session:
-                await session.execute(
-                    delete(AdminSession).where(
-                        AdminSession.token_hash == auth.digest(token)
-                    )
-                )
+            await auth.revoke(app.state.session_factory, token)
         response = Response(status_code=204)
         response.delete_cookie(
             auth.cookie, path="/", secure=auth.secure, httponly=True, samesite="strict"

@@ -152,7 +152,7 @@ podman push --tls-verify=false 192.168.0.11:15000/pyscripts/kuberay-operator:v1.
 | 配置范围 | 启用要求 |
 | --- | --- |
 | 数据库 | 启用 `PYSCRIPTS_DATABASE_URL` 或 `PYSCRIPTS_DATABASE_PASSWORD` 二者之一。完整地址优先。分项方式还需核对主机、端口、库名和账号 |
-| 管理登录 | 启用 `PYSCRIPTS_PUBLIC_BASE_URL`、`PYSCRIPTS_OIDC_ISSUER`、`PYSCRIPTS_OIDC_CLIENT_ID`、`PYSCRIPTS_OIDC_CLIENT_SECRET` 和 `PYSCRIPTS_ADMIN_SESSION_SECRET`。用 `openssl rand -hex 32` 单独生成会话密钥并保持稳定 |
+| 管理登录 | 启用 `PYSCRIPTS_PUBLIC_BASE_URL`、`PYSCRIPTS_OIDC_ISSUER`、`PYSCRIPTS_OIDC_CLIENT_ID`、`PYSCRIPTS_OIDC_CLIENT_SECRET` 和 `PYSCRIPTS_OIDC_ADMIN_GROUP`。会话密钥由网关首次启动时生成并持久化到数据库 |
 | Ray 与存储 | 在 K8s 启用集群实际的 `PYSCRIPTS_RAY_ADDRESS`，核对节点标签、Worker Pool 和缓存目录。远程 Worker 需要可达的对象存储，启用 S3 时配置 Bucket、API 端点和凭据 |
 
 业务脚本的 `@config`、版本和执行快照仍由平台管理。KubeRay 单独提供 `RAY_AUTH_MODE` 和 `RAY_AUTH_TOKEN`。镜像与 Service 端口由部署清单管理。
@@ -213,14 +213,17 @@ Web 管理端只接受 Authentik OIDC 登录。以下示例使用内网 HTTP 管
 
 1. 在 Authentik 中创建 `pyscripts-admin` 组，添加获准管理平台的用户。该组成员拥有全部管理权限。
 2. 创建应用，Slug 使用 `pyscripts`，绑定 [OAuth2/OpenID Provider](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/)。
-   选择 Confidential 客户端、授权码流程和 RSA 签名证书（RS256）。将应用访问策略限制到管理员组。
+   选择 Confidential 客户端、授权码和刷新令牌两种授权方式，使用 RSA 签名证书（RS256）。
+   将应用访问策略限制到管理员组。访问令牌有效期设为 `hours=1`，刷新令牌有效期设为 `hours=8`。
+   刷新令牌轮换阈值和复用宽限期均设为 `seconds=0`，开启复用时撤销同一授权下所有令牌的选项。
 3. 在 Redirect URIs 选择 Strict，精确填写 `http://192.168.0.10:30080/auth/oidc/callback`。
    协议、主机、端口和路径必须匹配，不使用通配符或末尾斜杠。原生默认地址对应
    `http://127.0.0.1:8000/auth/oidc/callback`。
-4. 使用按应用区分的 Issuer，启用 **Include claims in id_token**，选择 `openid`、`profile` 和 `email`
+4. 使用按应用区分的 Issuer，启用 **Include claims in id_token**，选择 `openid`、`profile`、`email` 和 `offline_access`
    [作用域映射](https://docs.goauthentik.io/add-secure-apps/providers/property-mappings/)。
-   确认 ID Token 的 `groups` 是包含组名的数组。组名区分大小写。缺少该声明时拒绝登录。
-5. 将以下字段填入 CodeConfig 并启用。同时填写前面生成的 `PYSCRIPTS_ADMIN_SESSION_SECRET`。
+   确认 ID Token 和 UserInfo 的 `groups` 是包含当前组名的数组。组名区分大小写。
+   UserInfo 的 `sub` 必须与 ID Token 一致。组映射应根据当前用户的有效成员身份动态生成。
+5. 将以下五个字段填入 CodeConfig 并启用。管理员组请使用实际组名，例如 `DL_pyscripts_admin`。
    Issuer 应与发现文档中的 `issuer` 完全一致，包括末尾的 `/`。
 
 ```text
@@ -229,11 +232,9 @@ PYSCRIPTS_OIDC_ISSUER=https://auth.example.com/application/o/pyscripts/
 PYSCRIPTS_OIDC_CLIENT_ID=填写提供方的客户端ID
 PYSCRIPTS_OIDC_CLIENT_SECRET=填写提供方的客户端密钥
 PYSCRIPTS_OIDC_ADMIN_GROUP=pyscripts-admin
-PYSCRIPTS_ADMIN_SESSION_TTL_SECONDS=28800
-PYSCRIPTS_ADMIN_COOKIE_SECURE=false
 ```
 
-浏览器和网关都需要通过 HTTPS 访问 Authentik。发现文档、授权、Token 和 JWKS 端点应与 Issuer 同源。
+浏览器和网关都需要通过 HTTPS 访问 Authentik。发现文档、授权、Token、UserInfo、撤销和 JWKS 端点须与 Issuer 同源。
 若使用内部 CA，请使浏览器和网关信任签发证书的 CA。网关可通过进程环境变量 `SSL_CERT_FILE`
 指向挂载的 CA 证书包。
 
@@ -245,15 +246,25 @@ PYSCRIPTS_ADMIN_COOKIE_SECURE=false
 **升级与验收**
 
 - 删除部署配置中的旧 `PYSCRIPTS_ADMIN_PASSWORD`。启动时自动建表，关闭自动建表时先运行
-  `pyscripts-db --init`。新增 `admin_users` 和 `admin_sessions`。历史 `admin_credentials`
-  表保留且不再读取。旧密码与旧 Cookie 均失效。
+  `pyscripts-db --init`。网关首次启动时生成 32 字节随机密钥，保存在 `web_session_keys` 中，
+  后续启动复用。请保护数据库和备份。会话表 `admin_sessions` 保存 Cookie 摘要、加密的 OIDC
+  凭据和复查时间。升级时清除无法复查的旧会话，保留 `admin_users` 和业务 API Token。
+  历史 `admin_credentials` 表保留且不再读取。
 - `GET /auth/providers` 的 `oidc: true` 表示本地配置已就绪。缺少必填项时，管理接口返回 503，
   健康检查和业务接口仍可用。还需用管理员和非管理员分别验证登录和拒绝访问。
 - 登录过程中用于校验回调的状态只在当前网关进程保留 5 分钟。保持单实例、单进程，
   中途重启或超时需重新登录。已完成的登录使用数据库会话。平台以 Issuer 和 `sub` 识别账号。
-- 登录时检查管理员组。移出组或在 Authentik 退出后，已签发的平台会话可保持至到期，默认 8 小时。
-  控制台「退出」会立即撤销当前平台会话。紧急情况下可更换 `PYSCRIPTS_ADMIN_SESSION_SECRET`
-  并重启网关使所有平台会话失效。
+- 本地会话固定为 8 小时。访问令牌有效期为 1 小时时，到期前 90 秒内的首次管理请求会触发刷新。
+  空闲期间已过期的访问令牌也可以在下次请求时刷新。刷新前提是本地会话与刷新令牌均有效。
+  网关会加密保存轮换后的令牌，复查失败时不会延长会话。未获刷新令牌的旧会话需要重新登录一次。
+- 距上次验证已满 5 分钟或刚刚刷新令牌时，网关会先通过 Authentik UserInfo 复查 `sub`
+  和管理员组，成功后才放行。
+  前台页面每分钟查询一次 `/auth/session`，切回页面时也会查询。空闲会话在下次使用前复查。
+- 移出管理员组、刷新令牌失效或主体不匹配时，网关撤销当前会话并返回 401。临时网络故障或
+  Authentik 服务异常时返回 503，不延长复查期限。
+- 控制台「退出」会先删除当前平台会话，再请求 Authentik 撤销对应的刷新令牌和访问令牌。
+  远端撤销失败会记录告警，本地退出仍然生效。共享设备上还需单独退出 Authentik 单点登录。
+  如需紧急终止所有本地管理会话，可清空 `admin_sessions` 表。此操作不会调用远端撤销接口。
 
 ## 4. 手动启动服务
 
@@ -293,8 +304,7 @@ KubeRay 创建 token Secret `pyscripts-ray`，网关和启动检查通过 `secre
 K3s 默认 Traefik 可以让两个域名共用外部 `443`。
 编辑 `deploy/k8s/overlays/tls/ingress.yaml` 的两个真实域名和相应 `tls.hosts`，
 将 DNS 指向入口地址，并准备覆盖两个域名的证书。
-在 CodeConfig 设置 `PYSCRIPTS_PUBLIC_BASE_URL=https://实际Web域名`
-及 `PYSCRIPTS_ADMIN_COOKIE_SECURE=true`。
+在 CodeConfig 设置 `PYSCRIPTS_PUBLIC_BASE_URL=https://实际Web域名`，网关会自动启用 Cookie 的 Secure 属性。
 
 ```bash
 kubectl create namespace pyscripts --dry-run=client -o yaml | kubectl apply -f -

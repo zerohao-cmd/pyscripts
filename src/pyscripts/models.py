@@ -13,6 +13,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -170,6 +171,13 @@ class AdminUser(Base):
     last_login_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class WebSessionKey(Base):
+    __tablename__ = "web_session_keys"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    secret: Mapped[bytes] = mapped_column(LargeBinary(32))
+
+
 class AdminSession(Base):
     __tablename__ = "admin_sessions"
 
@@ -178,6 +186,8 @@ class AdminSession(Base):
         ForeignKey("admin_users.id", ondelete="CASCADE"), index=True
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    recheck_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    oidc_credentials: Mapped[bytes] = mapped_column(LargeBinary)
 
 
 class Revision(Base):

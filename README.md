@@ -149,22 +149,30 @@ table check.
 ### Management console sign-in
 
 The console uses Authentik OpenID Connect exclusively. Configure a confidential
-client with an RSA signing certificate, enable claims in the ID token and grant
-`openid profile email`. The ID token must carry a `groups` array containing
+client with an RSA signing certificate, enable authorization code and refresh
+token grants, and include claims in the ID token. Map the scopes
+`openid profile email offline_access`. Both the ID token and UserInfo must
+carry a `groups` array containing
 `PYSCRIPTS_OIDC_ADMIN_GROUP` (default `pyscripts-admin`). Set the HTTPS issuer
 exactly as published, including the trailing slash, in `PYSCRIPTS_OIDC_ISSUER`.
 Set `PYSCRIPTS_OIDC_CLIENT_ID` and `PYSCRIPTS_OIDC_CLIENT_SECRET` in CodeConfig.
 
 Set `PYSCRIPTS_PUBLIC_BASE_URL` to the browser-facing Web origin. Register its
-exact `/auth/oidc/callback` URL in Authentik. Generate
-`PYSCRIPTS_ADMIN_SESSION_SECRET` with `openssl rand -hex 32` and keep it stable.
-Missing settings disable management access. The old password and cookies no
-longer work. Run `pyscripts-db --init` if automatic schema creation is off.
+exact `/auth/oidc/callback` URL in Authentik. These five settings are the only
+console login settings. Run `pyscripts-db --init` before upgrading if automatic
+schema creation is off. The gateway generates a random session key once and
+keeps it in `web_session_keys`. Existing users must sign in again on upgrade.
 
 The gateway exchanges the authorization code using PKCE, verifies the signed
-ID token and creates a revocable local session. Group membership is checked at
-sign-in. Sessions expire after eight hours by default. Signing out ends the
-local session only. See the [deployment guide](deploy/README.md#authentik-登录)
+ID token and creates a revocable local session for up to eight hours.
+Use one-hour access tokens and eight-hour refresh tokens with rotation on
+every use. The gateway encrypts both tokens and renews them on demand without
+extending the local session. The next management request after five minutes
+or a token refresh checks the subject and groups against Authentik UserInfo.
+A failed membership check revokes the session. An unavailable provider blocks
+the request until a check succeeds. The Web UI polls the session and checks
+again when the tab becomes visible. Signing out deletes the local session
+and requests revocation of its tokens. The Authentik SSO login stays active. See the [deployment guide](deploy/README.md#authentik-登录)
 for the HTTP deployment risks, Authentik configuration and upgrade steps.
 
 ### API access tokens

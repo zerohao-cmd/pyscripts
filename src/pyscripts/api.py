@@ -150,6 +150,7 @@ def create_app(
         app.state.engine = engine
         app.state.session_factory = create_session_factory(engine)
         async with session_scope(app.state.session_factory) as session:
+            await app.state.admin_auth.initialize(session)
             repository = PlatformRepository(session)
             stopped_services = (
                 await repository.stop_services_with_unsupported_interfaces()

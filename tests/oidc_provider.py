@@ -65,6 +65,17 @@ class Provider:
         self.codes = {}
         self.exchanges = 0
         self.metadata = {}
+        self.lifetime = 3600
+        self.userinfo_requests = 0
+        self.userinfo_status = 200
+        self.issue_refresh = True
+        self.refresh_requests = []
+        self.refresh_tokens = set()
+        self.refresh_status = 200
+        self.revocations = []
+        self.revocation_status = 200
+        self.last_bearer = None
+        self.userinfo = {"sub": "account-42", "groups": ["pyscripts-admin"]}
 
     def issue_token(self, params):
         now = int(time.time())
@@ -110,9 +121,19 @@ def local_provider(root):
                         + "/application/o/authorize/",
                         "token_endpoint": provider.base + "/application/o/token/",
                         "jwks_uri": provider.issuer + "jwks/",
+                        "userinfo_endpoint": provider.base + "/application/o/userinfo/",
+                        "revocation_endpoint": provider.base + "/application/o/revoke/",
                         **provider.metadata,
                     }
                 )
+            elif path.path == "/application/o/userinfo/":
+                provider.last_bearer = self.headers["Authorization"]
+                assert provider.last_bearer.startswith("Bearer not-for-the-browser")
+                provider.userinfo_requests += 1
+                if provider.userinfo_status == 200:
+                    self.send_json(provider.userinfo)
+                else:
+                    self.send_error(provider.userinfo_status)
             elif path.path == "/application/o/pyscripts/jwks/":
                 key = json.loads(
                     jwt.algorithms.RSAAlgorithm.to_jwk(provider.key.public_key())
@@ -128,7 +149,12 @@ def local_provider(root):
                 params = dict(httpx.QueryParams(path.query))
                 assert params["client_id"] == "console"
                 assert params["response_type"] == "code"
-                assert params["scope"].split() == ["openid", "profile", "email"]
+                assert params["scope"].split() == [
+                    "openid",
+                    "profile",
+                    "email",
+                    "offline_access",
+                ]
                 assert params["code_challenge_method"] == "S256"
                 assert "code_verifier" not in params and "client_secret" not in params
                 code = "test-oidc-code-" + secrets.token_urlsafe(16)
@@ -143,7 +169,6 @@ def local_provider(root):
                 self.send_error(404)
 
         def do_POST(self):
-            assert self.path == "/application/o/token/"
             body = {
                 k: v[0]
                 for k, v in parse_qs(
@@ -154,6 +179,38 @@ def local_provider(root):
                 body["client_id"] == "console"
                 and body["client_secret"] == "issuer-secret"
             )
+            if self.path == "/application/o/revoke/":
+                provider.revocations.append((body["token_type_hint"], body["token"]))
+                if provider.revocation_status != 200:
+                    self.send_error(provider.revocation_status)
+                    return
+                provider.refresh_tokens.discard(body["token"])
+                self.send_json({})
+                return
+            assert self.path == "/application/o/token/"
+            if body["grant_type"] == "refresh_token":
+                old = body["refresh_token"]
+                provider.refresh_requests.append(old)
+                if provider.refresh_status != 200:
+                    self.send_error(provider.refresh_status)
+                    return
+                if old not in provider.refresh_tokens:
+                    self.send_error(400)
+                    return
+                provider.refresh_tokens.remove(old)
+                rotated = "refresh-rotated-" + str(len(provider.refresh_requests))
+                provider.refresh_tokens.add(rotated)
+                self.send_json(
+                    {
+                        "access_token": "not-for-the-browser-" + rotated,
+                        "token_type": "Bearer",
+                        "expires_in": provider.lifetime,
+                        **(
+                            {"refresh_token": rotated} if provider.issue_refresh else {}
+                        ),
+                    }
+                )
+                return
             assert body["grant_type"] == "authorization_code"
             params = provider.codes.pop(body["code"], None)
             if params is None:
@@ -165,11 +222,16 @@ def local_provider(root):
                 jwt.utils.base64url_encode(digest).decode() == params["code_challenge"]
             )
             provider.exchanges += 1
+            refresh = "refresh-initial-" + str(provider.exchanges)
+            if provider.issue_refresh:
+                provider.refresh_tokens.add(refresh)
             self.send_json(
                 {
                     "id_token": provider.issue_token(params),
                     "token_type": "Bearer",
                     "access_token": "not-for-the-browser",
+                    "expires_in": provider.lifetime,
+                    **({"refresh_token": refresh} if provider.issue_refresh else {}),
                 }
             )
 
@@ -183,8 +245,6 @@ def local_provider(root):
             "PYSCRIPTS_OIDC_CLIENT_SECRET": "issuer-secret",
             "PYSCRIPTS_OIDC_ADMIN_GROUP": "pyscripts-admin",
             "PYSCRIPTS_PUBLIC_BASE_URL": "http://testserver",
-            "PYSCRIPTS_ADMIN_COOKIE_SECURE": "false",
-            "PYSCRIPTS_ADMIN_SESSION_SECRET": "test-session-secret-with-at-least-32-characters",
             "SSL_CERT_FILE": str(pem),
             "NO_PROXY": "127.0.0.1,localhost,testserver",
         }
