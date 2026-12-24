@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
+import sys
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,8 +17,10 @@ from pydantic import SecretStr
 
 from pyscripts.api import create_app
 from pyscripts.config import Settings
+from pyscripts.runtime.probe import probe_environment
 from pyscripts.runtime.profiles import (
     RuntimeEnvironmentValidation,
+    RuntimeProfileCompatibilityError,
     RuntimeProfileValidationError,
     build_runtime_env,
     materialize_runtime_env,
@@ -126,6 +131,62 @@ def test_custom_pypi_index_is_used_by_ray_runtime_env() -> None:
         "192.168.0.11",
     ]
     assert "pip_install_options" not in template["pip"]
+
+
+@pytest.mark.parametrize(
+    ("runtime_version", "base_version"), [("1.0", "2.0"), ("2.0", "1.0")]
+)
+def test_probe_uses_runtime_import_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_version: str,
+    base_version: str,
+) -> None:
+    base = tmp_path / "base"
+    runtime = tmp_path / "runtime"
+    for root, name, version in (
+        (base, "Probe.Example", base_version),
+        (runtime, "probe_example", runtime_version),
+        (base, "inherited-only", "3.0"),
+    ):
+        module = canonicalize_name(name).replace("-", "_")
+        metadata = root / f"{module}-{version}.dist-info"
+        metadata.mkdir(parents=True)
+        (metadata / "METADATA").write_text(f"Name: {name}\nVersion: {version}\n")
+        (root / f"{module}.py").write_text(f"__version__ = {version!r}\n")
+
+    monkeypatch.setattr(sys, "path", [str(runtime), str(base)])
+    with (
+        patch.dict(sys.modules),
+        patch(
+            "pyscripts.runtime.probe.subprocess.run",
+            return_value=SimpleNamespace(returncode=0),
+        ),
+    ):
+        result = probe_environment(["probe_example"])
+    assert result["imports"]["probe_example"] == runtime_version
+    assert result["installed"] == {
+        "inherited-only": "3.0",
+        "probe-example": importlib.metadata.version("probe-example"),
+    }
+    profile = SimpleNamespace(
+        version=SimpleNamespace(
+            python_version="3.12",
+            profile_ref="test@v1",
+            resolved_dependencies=result["installed"],
+        )
+    )
+    validate_project_compatibility(
+        profile,
+        requires_python=">=3.12",
+        dependencies=[f"probe-example=={runtime_version}"],
+    )
+    with pytest.raises(RuntimeProfileCompatibilityError):
+        validate_project_compatibility(
+            profile,
+            requires_python=">=3.12",
+            dependencies=[f"probe-example=={base_version}"],
+        )
 
 
 def test_hook_package_is_platform_provided() -> None:

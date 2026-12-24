@@ -9,4 +9,4 @@ resources:
 images:
   - name: pyscripts-gateway
     newName: 192.168.0.11:15000/pyscripts/gateway
-    newTag: "0.1.2-runtime-importfix-20261028"
+    newTag: "0.1.2-runtime-probe-20261215-86869f44"

@@ -27,11 +27,16 @@ def probe_environment(import_checks: list[str]) -> dict[str, Any]:
         module = importlib.import_module(module_name)
         imported[module_name] = str(getattr(module, "__version__", "OK"))
 
-    installed = {
-        re.sub(r"[-_.]+", "-", distribution.metadata["Name"]).lower(): distribution.version
-        for distribution in importlib.metadata.distributions()
-        if distribution.metadata.get("Name")
-    }
+    installed: dict[str, str] = {}
+    for distribution in importlib.metadata.distributions():
+        name = distribution.metadata.get("Name")
+        if not name:
+            continue
+        # Discovery follows sys.path. Keep the runtime_env copy ahead of any
+        # inherited distribution, even when the runtime pins an older version.
+        key = re.sub(r"[-_.]+", "-", name).lower()
+        if key not in installed:
+            installed[key] = distribution.version
     return {
         "python": ".".join(map(str, sys.version_info[:3])),
         "installed": dict(sorted(installed.items())),
