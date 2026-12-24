@@ -6,8 +6,8 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import (
-    Boolean,
     JSON,
+    Boolean,
     DateTime,
     Enum,
     ForeignKey,
@@ -125,6 +125,22 @@ class Service(Base):
         return self.webhook_token_hash is not None
 
 
+class ServiceCallGrant(Base):
+    __tablename__ = "service_call_grants"
+
+    service_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("services.id", ondelete="CASCADE"), primary_key=True
+    )
+    caller_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("services.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    endpoint_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    created_by: Mapped[str] = mapped_column(String(256))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 class ApiAccessToken(Base):
     __tablename__ = "api_access_tokens"
 
@@ -142,20 +158,26 @@ class ApiAccessToken(Base):
     )
 
 
-class AdminCredential(Base):
-    __tablename__ = "admin_credentials"
+class AdminUser(Base):
+    __tablename__ = "admin_users"
+    __table_args__ = (UniqueConstraint("issuer", "subject", name="uq_admin_oidc_identity"),)
 
-    username: Mapped[str] = mapped_column(String(64), primary_key=True)
-    password_hash: Mapped[str] = mapped_column(Text)
-    session_version: Mapped[int] = mapped_column(
-        Integer, default=1, server_default="1"
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    issuer: Mapped[str] = mapped_column(Text)
+    subject: Mapped[str] = mapped_column(String(255))
+    username: Mapped[str] = mapped_column(String(256))
+    email: Mapped[str | None] = mapped_column(String(320))
+    last_login_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AdminSession(Base):
+    __tablename__ = "admin_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("admin_users.id", ondelete="CASCADE"), index=True
     )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
-    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class Revision(Base):
@@ -451,6 +473,9 @@ class InvocationExecution(Base):
     artifact_digest: Mapped[str] = mapped_column(String(128))
     execution_kind: Mapped[ExecutionKind] = mapped_column(
         Enum(ExecutionKind, native_enum=False)
+    )
+    service_calls: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON_VALUE, nullable=True, deferred=True
     )
     log_bytes: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     logs_truncated: Mapped[bool] = mapped_column(

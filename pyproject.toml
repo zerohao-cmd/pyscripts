@@ -10,6 +10,8 @@ dependencies = [
     "fastapi>=0.116.0",
     "grpcio>=1.74.0",
     "grpcio-tools>=1.74.0",
+    "httpx>=0.28.0,<1",
+    "pyjwt[crypto]>=2.12,<3",
     "packaging>=25.0",
     "protobuf>=6.31.0",
     "pyscripts-hook",
@@ -27,7 +29,6 @@ pyscripts-db = "pyscripts.init_db:main"
 [dependency-groups]
 dev = [
     "aiosqlite>=0.21.0",
-    "httpx>=0.28.0",
     "pytest>=8.4.0",
     "pytest-asyncio>=1.1.0",
 ]

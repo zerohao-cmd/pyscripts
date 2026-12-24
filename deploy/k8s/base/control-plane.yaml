@@ -25,8 +25,7 @@ spec:
         app.kubernetes.io/component: control-plane
         app.kubernetes.io/part-of: pyscripts
     spec:
-      # Use DNS for Service discovery. Generated PYSCRIPTS_GRPC_PORT would
-      # override the integer setting in .env with a tcp:// URL.
+      # Service discovery uses DNS. Keep generated service variables out of the Pod.
       enableServiceLinks: false
       serviceAccountName: pyscripts-control-plane
       terminationGracePeriodSeconds: 90
@@ -46,8 +45,8 @@ spec:
             - |
               import time
               import ray
-              from pyscripts.config import Settings
-              settings = Settings()
+              from pyscripts.config import get_settings
+              settings = get_settings()
               deadline = time.monotonic() + 600
               while time.monotonic() < deadline:
                   try:
@@ -67,6 +66,16 @@ spec:
               else:
                   raise SystemExit('Ray was not ready within 600 seconds')
           env:
+            - name: CONFIG_BASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: pyscripts-codeconfig
+                  key: CONFIG_BASE_URL
+            - name: CONFIG_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: pyscripts-codeconfig
+                  key: CONFIG_TOKEN
             - name: RAY_AUTH_MODE
               value: token
             - name: HOME
@@ -88,10 +97,6 @@ spec:
             capabilities:
               drop: [ALL]
           volumeMounts:
-            - name: config
-              mountPath: /app/.env
-              subPath: .env
-              readOnly: true
             - name: tmp
               mountPath: /tmp
       containers:
@@ -106,6 +111,16 @@ spec:
             - name: grpc
               containerPort: 50051
           env:
+            - name: CONFIG_BASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: pyscripts-codeconfig
+                  key: CONFIG_BASE_URL
+            - name: CONFIG_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: pyscripts-codeconfig
+                  key: CONFIG_TOKEN
             - name: RAY_AUTH_MODE
               value: token
             - name: HOME
@@ -150,19 +165,11 @@ spec:
             capabilities:
               drop: [ALL]
           volumeMounts:
-            - name: config
-              mountPath: /app/.env
-              subPath: .env
-              readOnly: true
             - name: contract-cache
               mountPath: /var/lib/pyscripts/contracts
             - name: tmp
               mountPath: /tmp
       volumes:
-        - name: config
-          secret:
-            secretName: pyscripts-config
-            defaultMode: 0440
         # These are rebuildable scratch files; durable artifacts live in S3.
         - name: contract-cache
           emptyDir:

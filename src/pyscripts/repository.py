@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
 from packaging.version import Version
-from sc_hook._config import CONFIG_PROTOCOL, ConfigSnapshot
+from sc_hook._config import CONFIG_PROTOCOL
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pyscripts import service_config as configs
 from pyscripts.models import (
-    AdminCredential,
     ApiAccessToken,
     ApiContract,
     ContractStatus,
@@ -33,6 +32,7 @@ from pyscripts.models import (
     RuntimeProfileVersion,
     RuntimeTrackingMode,
     Service,
+    ServiceCallGrant,
     ServiceConfigVersion,
     ServiceRelease,
     ServiceStatus,
@@ -42,6 +42,7 @@ from pyscripts.runtime.profiles import (
     RuntimeProfileCompatibilityError,
     validate_project_compatibility,
 )
+from pyscripts.runtime.target import ResolvedEndpoint, manifest_timeout
 from pyscripts.schemas import (
     CreateRuntimeLabelRequest,
     CreateRuntimeProfileVersionRequest,
@@ -65,35 +66,6 @@ class InvalidTransitionError(RuntimeError):
 # validating and activating the same method path.
 _GRPC_ROUTE_ACTIVATION_LOCK = 0x50595343525043
 CURRENT_INTERFACE_SPEC_VERSION = 2
-
-
-@dataclass(frozen=True, slots=True)
-class ResolvedEndpoint:
-    service_id: uuid.UUID
-    service_name: str
-    revision_id: uuid.UUID
-    revision: str
-    artifact_uri: str
-    artifact_digest: str
-    runtime_profile: str
-    endpoint_manifest: list[dict[str, Any]]
-    endpoint_id: str
-    task_type: str
-    entrypoint: str
-    grpc: dict[str, str] | None = None
-    environment_digest: str | None = None
-    runtime_env: dict[str, Any] | None = None
-    worker_pool: str | None = None
-    runtime_profile_version_id: uuid.UUID | None = None
-    num_cpus: float | None = None
-    num_gpus: float | None = None
-    io_type: tuple[str, ...] = ("rest",)
-    pip_source: str = "default"
-    pip_index_url: str | None = None
-    config_version_id: uuid.UUID | None = None
-    config_class: str | None = None
-    config_schema: dict = field(default_factory=dict)
-    config_snapshot: ConfigSnapshot | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,44 +162,6 @@ class PlatformRepository:
         self.session.add(service)
         await self.session.flush()
         return service
-
-    async def get_admin_credential(
-        self,
-        username: str = "admin",
-        *,
-        for_update: bool = False,
-    ) -> AdminCredential | None:
-        statement = select(AdminCredential).where(
-            AdminCredential.username == username
-        )
-        if for_update:
-            statement = statement.with_for_update()
-        return await self.session.scalar(statement)
-
-    async def create_admin_credential(
-        self,
-        password_hash: str,
-        username: str = "admin",
-    ) -> AdminCredential:
-        credential = AdminCredential(
-            username=username,
-            password_hash=password_hash,
-            session_version=1,
-        )
-        self.session.add(credential)
-        await self.session.flush()
-        return credential
-
-    async def update_admin_password(
-        self,
-        credential: AdminCredential,
-        password_hash: str,
-    ) -> AdminCredential:
-        credential.password_hash = password_hash
-        credential.session_version += 1
-        credential.updated_at = datetime.now(UTC)
-        await self.session.flush()
-        return credential
 
     async def list_services(self) -> list[Service]:
         result = await self.session.scalars(select(Service).order_by(Service.name))
@@ -326,6 +260,12 @@ class PlatformRepository:
         )
         await self.session.execute(
             delete(Invocation).where(Invocation.service_id == service_id)
+        )
+        await self.session.execute(
+            delete(ServiceCallGrant).where(
+                (ServiceCallGrant.service_id == service_id)
+                | (ServiceCallGrant.caller_id == service_id)
+            )
         )
         service.active_config_version_id = None
         await self.session.flush()
@@ -1010,6 +950,13 @@ class PlatformRepository:
             "spec_version": 2,
             "endpoints": [endpoint.to_manifest() for endpoint in request.endpoints],
         }
+        service_parameters = {
+            spec.id: spec.service_signature
+            for spec in request.endpoints
+            if spec.service_signature is not None
+        }
+        if service_parameters:
+            manifest["service_parameters"] = service_parameters
         if request.config_class:
             manifest.update(
                 config_class=request.config_class,
@@ -1231,6 +1178,17 @@ class PlatformRepository:
         revision.status = RevisionStatus.ACTIVE
         revision.activated_at = now
         service.active_revision_id = revision.id
+        # Removing an export also revokes its grants, even if a later release restores it.
+        exports = [
+            item["id"] for item in revision.manifest["endpoints"]
+            if "service" in item.get("io_type", ())
+        ]
+        await self.session.execute(
+            delete(ServiceCallGrant).where(
+                ServiceCallGrant.service_id == service_id,
+                ServiceCallGrant.endpoint_id.not_in(exports),
+            )
+        )
         if not service_was_stopped:
             service.status = ServiceStatus.ACTIVE
         self.session.add(
@@ -1527,6 +1485,12 @@ class PlatformRepository:
         endpoint_spec = next(
             item for item in endpoint_manifest if item["id"] == endpoint.endpoint_id
         )
+        signature = revision.manifest.get("service_parameters", {}).get(
+            endpoint.endpoint_id, {}
+        )
+        if isinstance(signature, list):
+            # A positional-only manifest stores the parameter order as a list.
+            signature = {"positional": signature}
         return ResolvedEndpoint(
             service_id=service.id,
             service_name=service.name,
@@ -1548,12 +1512,15 @@ class PlatformRepository:
             runtime_profile_version_id=profile.id if profile else None,
             num_cpus=endpoint_spec.get("num_cpus"),
             num_gpus=endpoint_spec.get("num_gpus"),
+            time_out=manifest_timeout(endpoint_spec),
             io_type=tuple(endpoint_spec.get("io_type", ["rest"])),
             pip_source=profile.pip_source if profile else "default",
             pip_index_url=profile.pip_index_url if profile else None,
             config_version_id=service.active_config_version_id,
             config_class=revision.manifest.get("config_class"),
             config_schema=revision.manifest.get("config_schema", {}),
+            parameter_order=tuple(signature.get("positional", ())),
+            optional_parameters=tuple(signature.get("optional", ())),
         )
 
     async def bind_config(
@@ -1658,6 +1625,7 @@ class PlatformRepository:
         logs: tuple[CapturedLogChunk, ...] = (),
         log_bytes: int = 0,
         logs_truncated: bool = False,
+        service_calls: list[dict] | None = None,
     ) -> None:
         invocation = await self.session.get(Invocation, invocation_id)
         if invocation is None:
@@ -1669,6 +1637,8 @@ class PlatformRepository:
         if execution is not None:
             execution.log_bytes = log_bytes
             execution.logs_truncated = logs_truncated
+            if service_calls:
+                execution.service_calls = service_calls
         if logs:
             self.session.add_all(
                 InvocationLog(

@@ -12,7 +12,7 @@
 | 查询状态 | `GET /v1/tasks/{task_id}` | `TaskService.GetTaskStatus(TaskRef) → TaskInfo` |
 | 获取结果 | `GET /v1/tasks/{task_id}/result` | `DemoTasks.GetAddResult(TaskRef) → AddResponse` |
 
-保留现有 `POST /v1/services/{service_name}/{endpoint_id}` 和同步业务 RPC 的签名、返回值及取消语义。新任务接口独立启用。Hook、`remote_call()` 和业务函数参数不变。`IOType.Rest`、`IOType.Grpc` 仍决定公开渠道，`Inner` 不能直接注册。此轮不增加取消、主动重跑、流式日志或进度百分比。
+保留现有 `POST /v1/services/{service_name}/{endpoint_id}` 和同步业务 RPC 的签名、返回值及取消语义。新任务接口独立启用。Hook、`remote_call()` 和业务函数参数不变。`IOType.Rest`、`IOType.Grpc` 仍决定公开渠道，仅声明 `Inner` 或 `Service` 的端点不能直接注册。此轮不增加取消、主动重跑、流式日志或进度百分比。
 
 **两种协议共享 ID、归属和状态。** 双协议 Endpoint 的结果可通过两种协议读取，单协议 Endpoint 只通过声明的协议交付业务数据。补交用原协议、原方法和原内容，切换协议重交同一 ID 返回冲突，不创建第二个任务。两种协议的状态接口都能凭 ID 查询本人任务。
 
@@ -275,11 +275,13 @@ flowchart LR
 2. 按快照中的 `revision_id`、`runtime_profile_version_id`、环境和 Artifact 摘要重建 `ResolvedEndpoint`。按 `config_version_id` 读取原服务的不可变配置，用原 Revision 校验并生成只读执行上下文。保留完整 Manifest 供内部调用，重新签发短期下载地址。重启和重新领取走同一路径，禁止改查当前活动绑定或使用测试默认值。
 3. 下载并核验参数，REST 用固定 Schema 恢复 Python 值，gRPC 保留原始字节。复用 IO 预留和 Compute 并发限制。在实际调用业务 `.remote()` 之前，按任务 ID、租约代次、有效期和原状态条件更新为 `RUNNING`，设置 `started_at`，提交成功后才能派发。更新失败释放预留，禁止执行。调度器需提供这个明确的派发边界。
 4. 在执行和结果落盘阶段定时续租。完成写入必须校验同一代次和状态，旧执行者不得覆盖已确认的终态。将输出、错误、日志、计时和终态一起提交，成功状态必须能对应到已持久化的结果。
-5. 排队时间、脚本执行时间、客户端等待时间分别计时。容量不足且确定未派发时，释放租约，带退避回到队列。排队过久记 `TIMED_OUT / QUEUE_TIMEOUT`。执行超时沿用 `invocation_timeout_seconds` 和现有按 IO lease 或 Compute ObjectRef 取消的机制，标为 `TIMED_OUT / EXECUTION_TIMEOUT`。客户端断线不触发这些取消动作。
+5. 排队时间、脚本执行时间、客户端等待时间分别计时。容量不足且确定未派发时，释放租约，带退避回到队列。排队过久记 `TIMED_OUT / QUEUE_TIMEOUT`。执行超时使用任务绑定 Revision 的 `@hook(time_out=...)`，未设置时继承 CodeConfig 的 `PYSCRIPTS_INVOCATION_TIMEOUT_SECONDS`。沿用现有按 IO lease 或 Compute ObjectRef 取消的机制，标为 `TIMED_OUT / EXECUTION_TIMEOUT`。客户端断线不触发这些取消动作。
 
-复用 `service_config.snapshot()` 校验并读取配置。缓存按服务、不可变版本 ID 和字段定义摘要隔离，进程内最多 256 条 LRU。即使热更新后旧条目已淘汰，恢复时也按原 ID 加载。配置最多 100 个字段，规范化 JSON 不超过 64 KiB。业务参数配额独立计算，调度内存需要计入并发快照的开销。派发前核验 SDK 能力、配置协议与 V10 Actor 兼容性，旧执行器不得领取需要 Config 的任务。
+复用 `service_config.snapshot()` 校验并读取配置。缓存按服务、不可变版本 ID 和字段定义摘要隔离，进程内最多 256 条 LRU。即使热更新后旧条目已淘汰，恢复时也按原 ID 加载。配置最多 100 个字段，规范化 JSON 不超过 64 KiB。业务参数配额独立计算，调度内存需要计入并发快照的开销。派发前核验 SDK 能力、配置协议与 V11 Actor 兼容性，旧执行器不得领取需要 Config 的任务。
 
-Dispatcher 将固定的版本 ID 和对应字段值通过内部参数传给 IO Actor 或 Compute Task。Worker 以 `ContextVar` 绑定本次配置。`remote_call()` 沿用父任务的同一份配置，跨进程时显式传递。退出、异常及取消时恢复上下文，不在 Actor 实例或模块全局缓存当前值。
+Dispatcher 将固定的版本 ID 和对应字段值通过内部参数传给 IO Actor 或 Compute Task。Worker 以 `ContextVar` 绑定本次配置。同服务的 `remote_call()` 沿用父任务的同一份配置，跨进程时显式传递。退出、异常及取消时恢复上下文，不在 Actor 实例或模块全局缓存当前值。
+
+跨服务 `remote_call()` 由 Ray 调度器在首次访问每个下游时固定其独立的 Revision、Runtime Profile 和 `config_version_id`。后续访问复用快照并再次校验授权。当前同步路径把子调用明细保存在根执行的 `invocation_executions.service_calls`，用于审计。异步任务登记只固定入口服务，不能据此假定登记时已知完整调用图，也不能依赖完成后才写入的明细安全重放有副作用的子调用。
 
 ### 4.2 恢复规则
 
@@ -349,7 +351,7 @@ Dispatcher 将固定的版本 ID 和对应字段值通过内部参数传给 IO A
 | 2 · 后台执行与结果 | 新增 `tasks/dispatcher.py`、`tasks/payloads.py`，改 `api.py` 生命周期、`runtime/directory.py`、`loader.py`、`actor.py`、`compute.py`、`output.py`、`storage.py` | 断线后继续执行，重启按原配置恢复排队，租约过期不重复派发，IO 和 Compute 都能持久化两种表示 |
 | 3 · REST | 新增 `tasks/rest.py` 并在 `api.py` 注册，补 `schemas.py` 和 OpenAPI | 注册、查状态、取结果及重复提交均通过，覆盖真实断线 |
 | 4 · gRPC | 新增 `contracts/task_api.py`、`grpc_gateway/tasks.py`，更新 `builder.py`、`registry.py`、`server.py` 及契约下载 | 存量与新契约均能编译，强类型 Stub 跑通三项操作，旧任务跨版本可读 |
-| 5 · 生命周期与运维 | `config.py`、`.env.example`、保留策略、服务删除、环境回收、`deploy/`、健康检查及监控 | 孤儿对象可清理，停服和升级不丢任务，异常执行可定位，完成回滚演练 |
+| 5 · 生命周期与运维 | `config.py`、CodeConfig 配置定义、保留策略、服务删除、环境回收、`deploy/`、健康检查及监控 | 孤儿对象可清理，停服和升级不丢任务，异常执行可定位，完成回滚演练 |
 | 6 · 使用端和发布 | `ui/src/ApiDocs.tsx`、`apiDocExamples.ts`、`types.ts`、`App.tsx`、`USER_GUIDE.md`、`README.md` | 页面展示真实 RPC 和任务 ID，提供两种协议的提交、轮询、断线恢复示例，完成灰度验收 |
 
 ### 7.1 测试与验收
@@ -364,7 +366,7 @@ Dispatcher 将固定的版本 ID 和对应字段值通过内部参数传给 IO A
 | 在提交前、提交后响应前、取结果中途分别断开 | 用原 ID 查询或补交可恢复。gRPC deadline 到期和 HTTP 连接断开均不取消后台任务 |
 | 领取前、领取后、派发后、结果写入时杀进程 | 已知未派发可恢复，可能已派发不重跑，过期代次无法写入，持久化失败不假报成功 |
 | 排队时切换代码和运行环境，随后停服及重启 | 旧任务仍使用原快照，原 gRPC Stub 可回读，新 ID 遵循新配置或被拒绝 |
-| 注册与配置更新并发，排队时回滚，再跨进程调用 | REST、gRPC 各自只观察到完整版本组合。原 ID 重放与恢复不换配置，子任务继承原版本，新任务使用新版本 |
+| 注册与配置更新并发，排队时回滚，再跨进程调用 | REST、gRPC 各自只观察到完整版本组合。原 ID 重放与恢复不换配置，同服务子任务继承原版本，新任务使用新版本 |
 | 无 Config、快照损坏、旧版本仍有引用 | 无配置任务正常运行，损坏时不执行脚本、不读默认值，引用中的版本不能被清理 |
 | 双协议交叉读取，日期、Bytes、ArrowTable、嵌套结构、空值边界和超限 | 业务值一致，单协议接口无越权读取，错误格式和错误方法明确拒绝，状态轮询不读取大对象 |
 | 结果到期、日志保留数降至 1、服务删除重建、撤销 Token | 去重窗口内不重建任务，已撤销 Token 无法读写，过期不触发重算 |

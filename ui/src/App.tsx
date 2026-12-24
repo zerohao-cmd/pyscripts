@@ -10,6 +10,7 @@ import {
   type JSX,
 } from "solid-js";
 
+import { ServiceCallsPanel, ServiceCallTrace } from "./ServiceCallsPanel";
 import { ServiceConfigPanel } from "./ServiceConfigPanel";
 import { needsConfig } from "./serviceConfig";
 import { ApiError, api } from "./api";
@@ -93,10 +94,18 @@ const endpointMetadataFields = new Set([
   "grpc",
   "num_cpus",
   "num_gpus",
+  "log_retention_count",
+  "$time_out",
 ]);
 
 function endpointParameters(endpoint: Revision["endpoints"][number]): string[] {
-  return Object.keys(endpoint).filter((key) => !endpointMetadataFields.has(key));
+  return Object.keys(endpoint).filter((key) =>
+    !endpointMetadataFields.has(key) && (key !== "time_out" || typeof endpoint[key] === "object")
+  );
+}
+
+function endpointTimeout(endpoint: Revision["endpoints"][number]): number | undefined {
+  return typeof endpoint.time_out === "number" ? endpoint.time_out : endpoint.$time_out;
 }
 
 function grpcMethodName(service: string, method: string): string {
@@ -735,6 +744,7 @@ const InvocationLogModal: Component<{
         <div><span>耗时</span><strong class="mono">{duration(props.invocation)}</strong></div>
         <div><span>输出大小</span><strong class="mono">{props.invocation.log_bytes} B</strong></div>
       </div>
+      <ServiceCallTrace invocation={props.invocation.id} />
       <Show when={props.invocation.error}><div class="form-error">{props.invocation.error}</div></Show>
       <Show when={props.invocation.logs_truncated}><div class="banner banner--danger"><strong>日志已截断</strong><span>本次输出超过服务端单次调用上限，只保存了前 {props.invocation.log_bytes} 字节。</span></div></Show>
       <Show when={!props.loading} fallback={<div class="log-console log-console--empty">正在读取日志…</div>}>
@@ -748,58 +758,9 @@ const InvocationLogModal: Component<{
   </Modal>
 );
 
-const ChangePasswordModal: Component<{
-  onClose: () => void;
-  onChanged: () => void;
-}> = (props) => {
-  const [currentPassword, setCurrentPassword] = createSignal("");
-  const [newPassword, setNewPassword] = createSignal("");
-  const [confirmation, setConfirmation] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal("");
-
-  const submit: JSX.EventHandler<HTMLFormElement, SubmitEvent> = async (event) => {
-    event.preventDefault();
-    setError("");
-    if (newPassword().length < 12) {
-      setError("新密码至少需要 12 个字符。");
-      return;
-    }
-    if (newPassword() !== confirmation()) {
-      setError("两次输入的新密码不一致。");
-      return;
-    }
-    setBusy(true);
-    try {
-      await api.changeAdminPassword(currentPassword(), newPassword());
-      props.onChanged();
-    } catch (reason) {
-      setError(reason instanceof ApiError && reason.status === 400
-        ? "当前密码不正确。"
-        : errorMessage(reason));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Modal eyebrow="ADMIN SECURITY" title="修改管理员密码" onClose={props.onClose}>
-      <form class="form-stack" onSubmit={submit}>
-        <div class="auth-account"><span>管理员账户</span><strong>admin</strong></div>
-        <label class="field"><span>当前密码</span><input required type="password" autocomplete="current-password" value={currentPassword()} onInput={(event) => setCurrentPassword(event.currentTarget.value)} autofocus /></label>
-        <label class="field"><span>新密码</span><input required type="password" minlength="12" autocomplete="new-password" value={newPassword()} onInput={(event) => setNewPassword(event.currentTarget.value)} /><small>至少 12 个字符。修改后所有现有管理会话都会失效。</small></label>
-        <label class="field"><span>确认新密码</span><input required type="password" minlength="12" autocomplete="new-password" value={confirmation()} onInput={(event) => setConfirmation(event.currentTarget.value)} /></label>
-        <Show when={error()}><div class="form-error">{error()}</div></Show>
-        <footer class="modal__footer"><button class="button button--ghost" type="button" onClick={props.onClose}>取消</button><button class="button button--primary" type="submit" disabled={busy()}>{busy() ? "正在修改…" : "修改密码"}</button></footer>
-      </form>
-    </Modal>
-  );
-};
-
 const AdminConsole: Component<{
   username: string;
-  onLogout: () => void;
-  onPasswordChanged: () => void;
+  onLogout: () => Promise<void>;
 }> = (props) => {
   const [view, setView] = createSignal<View>("overview");
   const [services, setServices] = createSignal<Service[]>([]);
@@ -833,7 +794,7 @@ const AdminConsole: Component<{
   const [showPublish, setShowPublish] = createSignal(false);
   const [showServiceSettings, setShowServiceSettings] = createSignal(false);
   const [showRuntimeModal, setShowRuntimeModal] = createSignal(false);
-  const [showPasswordModal, setShowPasswordModal] = createSignal(false);
+  const [loggingOut, setLoggingOut] = createSignal(false);
   const [runtimeModalLabel, setRuntimeModalLabel] = createSignal<RuntimeLabel | null>(null);
   const [runtimeModalSource, setRuntimeModalSource] = createSignal<RuntimeProfileVersion | null>(null);
   const [selectedRuntimeId, setSelectedRuntimeId] = createSignal("");
@@ -1135,7 +1096,16 @@ const AdminConsole: Component<{
         </nav>
         <div class="sidebar__foot">
           <div class="environment"><span classList={{ "health-dot": true, "is-online": healthy() }} /><div><strong>{healthy() ? "控制面正常" : "连接异常"}</strong><span>HTTP · gRPC</span></div></div>
-          <div class="admin-identity"><div><strong>{props.username}</strong><span>管理员</span></div><div><button class="text-button" type="button" onClick={() => setShowPasswordModal(true)}>修改密码</button><button class="text-button" type="button" onClick={props.onLogout}>退出</button></div></div>
+          <div class="admin-identity">
+            <div><strong title={props.username}>{props.username}</strong><span>Authentik 管理员</span></div>
+            <button class="text-button" type="button" disabled={loggingOut()} onClick={async () => {
+              if (!leaveConfig()) return;
+              setLoggingOut(true);
+              try { await props.onLogout(); }
+              catch { notify("退出失败，请重试。", "danger"); }
+              finally { setLoggingOut(false); }
+            }}>退出</button>
+          </div>
           <a class="text-button" href="/api-docs">公开 API 文档 <Icon name="chevron" size={14} /></a>
         </div>
       </aside>
@@ -1251,6 +1221,11 @@ const AdminConsole: Component<{
                                   <span>参数</span>
                                   <strong class="mono">{endpointParameters(endpoint).join(", ") || "无"}</strong>
                                 </div>
+                                <div class="endpoint-card__meta">
+                                  <span>请求超时</span>
+                                  <strong>{endpointTimeout(endpoint) ?? serviceDetail()?.invocation_timeout_seconds} 秒 · {endpointTimeout(endpoint) == null ? "全局默认" : "@hook"}</strong>
+                                </div>
+                                <Show when={endpoint.io_type?.includes("service")}><code>service("{service.name}")["{endpoint.id}"].remote_call(…)</code></Show>
                                 <Show when={endpoint.grpc}><div class="endpoint-card__meta"><span>gRPC{endpoint.grpc!.generated ? " · AUTO" : ""}</span><strong class="mono" title={`${endpoint.grpc!.service}/${endpoint.grpc!.method}`}>{grpcMethodName(endpoint.grpc!.service, endpoint.grpc!.method)}</strong></div></Show>
                               </article>
                             )}</For>
@@ -1258,6 +1233,7 @@ const AdminConsole: Component<{
                         </Show>
                       </section>
 
+                      <ServiceCallsPanel serviceId={service.id} />
                       <section class="detail-section">
                         <header class="section-heading"><div><span class="eyebrow">REVISIONS</span><h3>发布历史</h3></div><span>{revisions().length} 个版本</span></header>
                         <Show when={revisions().length > 0} fallback={<EmptyState icon="box" title="还没有 revision" detail="同步 Git 后，平台会发现接口和配置字段。" />}>
@@ -1418,7 +1394,6 @@ const AdminConsole: Component<{
       <Show when={selectedRuntime()} keyed>{(selected) => <RuntimeProfileDetailModal label={selected.label} profile={selected.profile} onClose={() => setSelectedRuntimeId("")} onCreateVersion={() => openRuntimeModal(selected.label, selected.profile)} />}</Show>
       <Show when={showRuntimeModal()}><RuntimeProfileModal label={runtimeModalLabel()} sourceProfile={runtimeModalSource()} workerPools={workerPools()} onClose={() => setShowRuntimeModal(false)} onCreated={(profile) => { setShowRuntimeModal(false); notify(profile.status === "FAILED" ? `${profile.profile_ref} 校验失败` : `${profile.profile_ref} 已通过校验`, profile.status === "FAILED" ? "danger" : "success"); void load(true); }} /></Show>
       <Show when={selectedInvocation()} keyed>{(invocation) => <InvocationLogModal invocation={invocation} logs={invocationLogs()} loading={invocationLogsLoading()} error={invocationLogsError()} onClose={() => setSelectedInvocation(null)} />}</Show>
-      <Show when={showPasswordModal()}><ChangePasswordModal onClose={() => setShowPasswordModal(false)} onChanged={props.onPasswordChanged} /></Show>
       <Show when={toast()} keyed>{(item) => <div class={`toast toast--${item.tone}`}><Icon name={item.tone === "success" ? "check" : "x"} /><span>{item.message}</span></div>}</Show>
     </div>
   );

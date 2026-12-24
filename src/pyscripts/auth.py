@@ -1,135 +1,256 @@
+"""OIDC-only administration. Business API tokens have a separate trust boundary."""
+
 from __future__ import annotations
 
-import base64
-import hashlib
 import hmac
-import json
+import logging
 import secrets
-import time
-from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import jwt
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, RedirectResponse, Response
+from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette._utils import get_route_path
 
 from pyscripts.config import Settings
+from pyscripts.db import session_scope
+from pyscripts.models import AdminSession, AdminUser
+from pyscripts.oidc import (
+    CALLBACK_PATH,
+    LOGIN_TTL,
+    AccessDenied,
+    Authentik,
+    Identity,
+    InvalidLogin,
+)
+from pyscripts.schemas import AdminSessionResponse
 
-
-def _urlsafe_encode(value: bytes) -> str:
-    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
-
-
-def _urlsafe_decode(value: str) -> bytes:
-    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-
-
-@dataclass(frozen=True, slots=True)
-class AdminSession:
-    username: str
-    expires_at: int
-    credential_version: int
-
-
-def hash_admin_password(password: str) -> str:
-    salt = secrets.token_bytes(16)
-    digest = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt,
-        n=2**14,
-        r=8,
-        p=1,
-        dklen=32,
-    )
-    return f"scrypt$16384$8$1${_urlsafe_encode(salt)}${_urlsafe_encode(digest)}"
-
-
-def verify_admin_password(password: str, encoded: str) -> bool:
-    try:
-        algorithm, n, r, p, salt, expected = encoded.split("$", 5)
-        if algorithm != "scrypt":
-            return False
-        digest = hashlib.scrypt(
-            password.encode("utf-8"),
-            salt=_urlsafe_decode(salt),
-            n=int(n),
-            r=int(r),
-            p=int(p),
-            dklen=32,
-        )
-        expected_digest = _urlsafe_decode(expected)
-    except (ValueError, TypeError):
-        return False
-    return hmac.compare_digest(digest, expected_digest)
+logger = logging.getLogger(__name__)
 
 
 class AdminAuth:
-    """Single-administrator session signing with a database-backed password."""
-
     def __init__(self, settings: Settings):
-        self.username = settings.admin_username
-        self.cookie_name = settings.admin_cookie_name
-        self.ttl_seconds = settings.admin_session_ttl_seconds
-        self.cookie_secure = settings.admin_cookie_secure
-        self.bootstrap_password = (
-            settings.admin_password.get_secret_value()
-            if settings.admin_password is not None
-            else None
+        self.provider = Authentik(settings)
+        self.cookie = settings.admin_cookie_name
+        self.flow_cookie = self.cookie + "_oidc"
+        self.secure = settings.admin_cookie_secure or self.provider.origin.startswith(
+            "https:"
         )
-        self._secret = (
-            settings.admin_session_secret.get_secret_value().encode("utf-8")
-            if settings.admin_session_secret is not None
-            else None
+        self.ttl = settings.admin_session_ttl_seconds
+        secret = settings.admin_session_secret
+        key = secret.get_secret_value().encode() if secret else b""
+        self.configured = self.provider.configured and len(key) >= 32
+        # Session cookies are opaque. Rotate their namespace on any trust-policy change.
+        policy = (
+            f"{self.provider.issuer}\0{self.provider.client_id}\0"
+            f"{self.provider.group}\0{self.provider.base}"
         )
+        self._key = hmac.digest(key, policy.encode(), "sha256")
 
-    @property
-    def configured(self) -> bool:
-        return bool(self.username == "admin" and self._secret and len(self._secret) >= 32)
+    def digest(self, token: str) -> str:
+        return hmac.digest(self._key, token.encode(), "sha256").hex()
 
-    def issue_session(
-        self,
-        credential_version: int,
-        *,
-        now: int | None = None,
+    async def issue(
+        self, session: AsyncSession, identity: Identity, previous: str
     ) -> str:
-        if not self.configured or self._secret is None:
-            raise RuntimeError("administrator authentication is not configured")
-        issued_at = int(time.time()) if now is None else now
-        payload = _urlsafe_encode(
-            json.dumps(
-                {
-                    "sub": self.username,
-                    "iat": issued_at,
-                    "exp": issued_at + self.ttl_seconds,
-                    "ver": credential_version,
-                },
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode("utf-8")
+        now = datetime.now(UTC)
+        profile = {
+            "username": identity.username,
+            "email": identity.email,
+            "last_login_at": now,
+        }
+        insert = (
+            sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
         )
-        signature = _urlsafe_encode(
-            hmac.new(self._secret, payload.encode("ascii"), hashlib.sha256).digest()
+        user_id = await session.scalar(
+            insert(AdminUser)
+            .values(issuer=self.provider.issuer, subject=identity.subject, **profile)
+            .on_conflict_do_update(index_elements=["issuer", "subject"], set_=profile)
+            .returning(AdminUser.id)
         )
-        return f"{payload}.{signature}"
-
-    def verify_session(
-        self, token: str | None, *, now: int | None = None
-    ) -> AdminSession | None:
-        if not self.configured or self._secret is None or not token:
-            return None
-        try:
-            payload, signature = token.split(".", 1)
-            expected = _urlsafe_encode(
-                hmac.new(self._secret, payload.encode("ascii"), hashlib.sha256).digest()
+        await session.execute(
+            delete(AdminSession).where(
+                (AdminSession.expires_at <= now)
+                | (AdminSession.token_hash == self.digest(previous))
             )
-            if not hmac.compare_digest(expected, signature):
-                return None
-            value = json.loads(_urlsafe_decode(payload))
-            username = value["sub"]
-            expires_at = int(value["exp"])
-            credential_version = int(value["ver"])
-        except (ValueError, TypeError, KeyError, json.JSONDecodeError):
-            return None
-        current_time = int(time.time()) if now is None else now
-        if username != self.username or expires_at <= current_time:
-            return None
-        return AdminSession(
-            username=username,
-            expires_at=expires_at,
-            credential_version=credential_version,
         )
+        token = secrets.token_urlsafe(32)
+        session.add(
+            AdminSession(
+                token_hash=self.digest(token),
+                user_id=user_id,
+                expires_at=now + timedelta(seconds=self.ttl),
+            )
+        )
+        return token
+
+    async def lookup(self, request: Request) -> AdminSessionResponse | None:
+        token = request.cookies.get(self.cookie)
+        if not token or len(token) != 43:
+            return None
+        async with request.app.state.session_factory() as session:
+            row = (
+                await session.execute(
+                    select(AdminUser, AdminSession.expires_at)
+                    .join(AdminSession, AdminSession.user_id == AdminUser.id)
+                    .where(
+                        AdminSession.token_hash == self.digest(token),
+                        AdminSession.expires_at > datetime.now(UTC),
+                        AdminUser.issuer == self.provider.issuer,
+                    )
+                )
+            ).first()
+        if row is None:
+            return None
+        user, expires = row
+        return AdminSessionResponse(
+            user_id=user.id,
+            username=user.username,
+            email=user.email,
+            expires_at=expires if expires.tzinfo else expires.replace(tzinfo=UTC),
+        )
+
+
+def install(app: FastAPI, settings: Settings) -> None:
+    auth = AdminAuth(settings)
+    provider = auth.provider
+    app.state.admin_auth = auth
+
+    @app.middleware("http")
+    async def admin_access(request: Request, call_next):
+        # Match the same root_path handling as Starlette routing behind a proxy.
+        path = get_route_path(request.scope)
+        if not path.startswith(("/admin/", "/auth/")):
+            return await call_next(request)
+        if path == CALLBACK_PATH:
+            # Uvicorn reads the ASGI scope when writing the access log.
+            request.state.oidc_params = request.query_params
+            request.scope["query_string"] = b""
+        if not auth.configured and path != "/auth/providers":
+            response = JSONResponse({"detail": "OIDC login is not configured"}, 503)
+        elif (
+            request.method not in {"GET", "HEAD", "OPTIONS"}
+            and request.headers.get("origin", provider.origin) != provider.origin
+        ):
+            response = JSONResponse({"detail": "Invalid request origin"}, 403)
+        elif path.startswith("/admin/") or path == "/auth/session":
+            request.state.admin = await auth.lookup(request)
+            if request.state.admin is None:
+                response = JSONResponse({"detail": "administrator login required"}, 401)
+            else:
+                response = await call_next(request)
+        else:
+            response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
+    @app.get("/auth/providers")
+    async def providers() -> dict:
+        return {"oidc": auth.configured, "name": "Authentik"}
+
+    @app.get("/auth/oidc/login")
+    async def login(request: Request) -> Response:
+        if (
+            request.url.netloc.lower()
+            != httpx.URL(provider.origin).netloc.decode().lower()
+        ):
+            # Bind the temporary cookie to the canonical callback host.
+            return RedirectResponse(provider.base + "/auth/oidc/login", 303)
+        try:
+            url, browser = await provider.begin()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("OIDC discovery failed (%s)", type(exc).__name__)
+            return RedirectResponse("/?login_error=provider", 303)
+        response = RedirectResponse(url, 303)
+        response.set_cookie(
+            auth.flow_cookie,
+            browser,
+            max_age=LOGIN_TTL,
+            path=provider.flow_path,
+            secure=auth.secure,
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    @app.get(CALLBACK_PATH)
+    async def callback(request: Request) -> Response:
+        params = request.state.oidc_params
+        browser = request.cookies.get(auth.flow_cookie, "")
+        try:
+            pending = provider.consume(browser, params.get("state", ""))
+            if any(
+                len(params.getlist(k)) > 1 for k in ("state", "code", "iss", "error")
+            ):
+                raise InvalidLogin()
+            if params.get("iss", provider.issuer) != provider.issuer:
+                raise InvalidLogin()
+            if "error" in params:
+                raise AccessDenied()
+            identity = await provider.exchange(pending, params.get("code", ""))
+            async with session_scope(app.state.session_factory) as session:
+                token = await auth.issue(
+                    session, identity, request.cookies.get(auth.cookie, "")
+                )
+        except AccessDenied:
+            response = RedirectResponse("/?login_error=denied", 303)
+        except (httpx.HTTPError, SQLAlchemyError) as exc:
+            logger.warning("OIDC sign-in unavailable (%s)", type(exc).__name__)
+            response = RedirectResponse("/?login_error=provider", 303)
+        except (jwt.PyJWTError, ValueError, TypeError, OverflowError) as exc:
+            logger.warning("OIDC sign-in rejected (%s)", type(exc).__name__)
+            response = RedirectResponse("/?login_error=invalid", 303)
+        else:
+            response = RedirectResponse("/", 303)
+            response.set_cookie(
+                auth.cookie,
+                token,
+                max_age=auth.ttl,
+                path="/",
+                secure=auth.secure,
+                httponly=True,
+                samesite="strict",
+            )
+        response.delete_cookie(
+            auth.flow_cookie,
+            path=provider.flow_path,
+            secure=auth.secure,
+            httponly=True,
+            samesite="lax",
+        )
+        return response
+
+    @app.get("/auth/session")
+    async def current(request: Request) -> AdminSessionResponse:
+        return request.state.admin
+
+    @app.post("/auth/logout", status_code=204)
+    async def logout(request: Request) -> Response:
+        provider.pending.pop(request.cookies.get(auth.flow_cookie, ""), None)
+        token = request.cookies.get(auth.cookie)
+        if token:
+            async with session_scope(app.state.session_factory) as session:
+                await session.execute(
+                    delete(AdminSession).where(
+                        AdminSession.token_hash == auth.digest(token)
+                    )
+                )
+        response = Response(status_code=204)
+        response.delete_cookie(
+            auth.cookie, path="/", secure=auth.secure, httponly=True, samesite="strict"
+        )
+        response.delete_cookie(
+            auth.flow_cookie,
+            path=provider.flow_path,
+            secure=auth.secure,
+            httponly=True,
+            samesite="lax",
+        )
+        return response

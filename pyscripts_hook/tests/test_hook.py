@@ -14,6 +14,7 @@ from sc_hook import (
     RemoteCallContextError,
     TaskType,
     hook,
+    service,
     to_schema,
     use_remote_call_backend,
 )
@@ -29,6 +30,22 @@ class RecordingBackend:
 
 
 class HookTests(unittest.IsolatedAsyncioTestCase):
+    def test_timeout_is_optional_for_io_and_compute(self) -> None:
+        @hook([IOType.Rest, IOType.Grpc], time_out=0.25)
+        async def work(x: Int32) -> Int32:
+            return x
+
+        @hook([IOType.Inner], time_out=30)
+        def child(x: Int32) -> Int32:
+            return x
+
+        self.assertEqual(work.time_out, 0.25)
+        self.assertEqual(child.time_out, 30)
+        self.assertIsNone(hook([IOType.Rest])(child.func).time_out)
+        for invalid in (0, -1, True, False, "5", float("nan"), float("inf"), 10**400):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "time_out"):
+                hook([IOType.Rest], time_out=invalid)(child.func)
+
     async def test_infers_io_and_compute_task_types(self) -> None:
         @hook(io_types=[IOType.Rest])
         async def io_endpoint(value: Int32) -> Int32:
@@ -85,6 +102,38 @@ class HookTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(RemoteCallContextError):
             await asyncio.to_thread(parent_compute, 1)
+
+    async def test_service_proxy_requires_io_and_an_explicit_backend(self):
+        target = service("math-core")
+        with self.assertRaises(ValueError):
+            service("bad/name")
+        with self.assertRaises(ValueError):
+            target["bad/id"]
+        with self.assertRaises(RemoteCallContextError):
+            await target.add.remote_call(1)
+
+        @hook(io_types=[IOType.Service])
+        def compute(value: Int32) -> Int32:
+            return asyncio.run(target.add.remote_call(value))
+
+        @hook(io_types=[IOType.Rest, IOType.Service])
+        async def caller(value: Int32) -> Int32:
+            return await target["add-one"].remote_call(value, self=1)
+
+        with self.assertRaises(RemoteCallContextError):
+            await caller(2)
+        with self.assertRaises(RemoteCallContextError):
+            await asyncio.to_thread(compute, 1)
+
+        class Backend(RecordingBackend):
+            async def call_service(self, name, endpoint, args, kwargs):
+                self.calls.append((name + "." + endpoint, args, kwargs))
+                return 3
+
+        backend = Backend()
+        with use_remote_call_backend(backend):
+            self.assertEqual(await caller(2), 3)
+        self.assertEqual(backend.calls, [("math-core.add-one", (2,), {"self": 1})])
 
     async def test_bound_backend_handles_remote_call(self) -> None:
         backend = RecordingBackend()

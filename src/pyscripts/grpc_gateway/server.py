@@ -105,7 +105,7 @@ class GrpcInvocationDispatcher:
         try:
             raw_result = await asyncio.wait_for(
                 self._profile_scheduler.execute_grpc(target, request_id, payload),
-                timeout=self._timeout_seconds,
+                timeout=target.timeout_seconds(self._timeout_seconds),
             )
         except asyncio.CancelledError as error:
             await self._finish(request_id, InvocationStatus.CANCELLED, error)
@@ -198,6 +198,7 @@ class GrpcInvocationDispatcher:
                 logs_truncated=(
                     outcome.logs_truncated if outcome is not None else False
                 ),
+                service_calls=outcome.service_calls if outcome is not None else None,
             )
 
 
@@ -248,4 +249,4 @@ async def refresh_routes_forever(
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("failed to refresh dynamic gRPC routes")
+            logger.exception("failed to refresh gRPC and service routes")

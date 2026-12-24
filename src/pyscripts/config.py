@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
 
 from pydantic import AliasChoices, Field, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import (
+    BaseSettings,
+    PydanticBaseSettingsSource,
+    SettingsConfigDict,
+)
 from sqlalchemy import URL
+
+from pyscripts.codeconfig import CodeConfigSource
 
 
 class Settings(BaseSettings):
@@ -19,11 +24,22 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_prefix="PYSCRIPTS_",
-        env_file=".env",
-        env_file_encoding="utf-8",
         extra="ignore",
         populate_by_name=True,
+        hide_input_in_errors=True,
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # Only explicitly constructed values and the remote snapshot are valid.
+        return init_settings, CodeConfigSource(settings_cls)
 
     database_url: SecretStr | None = None
     database_host: str = "192.168.0.11"
@@ -66,7 +82,7 @@ class Settings(BaseSettings):
     actor_warm_idle_timeout_seconds: float = Field(default=1800.0, gt=0)
     actor_reaper_interval_seconds: float = Field(default=15.0, gt=0)
     actor_cache_root: Path = Path("/tmp/pyscripts-runtime")
-    invocation_timeout_seconds: float = Field(default=300.0, gt=0)
+    invocation_timeout_seconds: float = Field(default=300.0, gt=0, allow_inf_nan=False)
     invocation_log_max_bytes: int = Field(default=64 * 1024, ge=1024)
     invocation_log_chunk_bytes: int = Field(default=4 * 1024, ge=256)
     capture_stderr: bool = True
@@ -86,8 +102,10 @@ class Settings(BaseSettings):
     public_base_url: str | None = None
     webhook_max_body_bytes: int = Field(default=1024 * 1024, ge=1024)
 
-    admin_username: Literal["admin"] = "admin"
-    admin_password: SecretStr | None = None
+    oidc_issuer: str | None = None
+    oidc_client_id: str | None = None
+    oidc_client_secret: SecretStr | None = None
+    oidc_admin_group: str = "pyscripts-admin"
     admin_session_secret: SecretStr | None = None
     admin_session_ttl_seconds: int = Field(default=8 * 60 * 60, ge=300)
     admin_cookie_name: str = "pyscripts_admin_session"

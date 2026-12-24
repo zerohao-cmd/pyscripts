@@ -1,5 +1,5 @@
 import type {
-  AdminSession,
+  AdminSession, ServiceCallPolicy, ServiceGrant, ServiceCall,
   ConfigForm, ConfigVersion, ConfigDetail, Release, ExpectedBinding, SaveConfig,
   ApiToken,
   Contract,
@@ -67,20 +67,8 @@ export const api = {
   setUnauthorizedHandler: (handler?: () => void) => {
     unauthorizedHandler = handler;
   },
-  login: (password: string) =>
-    request<AdminSession>("/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ password }),
-    }),
+  providers: () => request<{ oidc: boolean; name: string }>("/auth/providers"),
   logout: () => request<void>("/auth/logout", { method: "POST" }),
-  changeAdminPassword: (currentPassword: string, newPassword: string) =>
-    request<void>("/admin/password", {
-      method: "POST",
-      body: JSON.stringify({
-        current_password: currentPassword,
-        new_password: newPassword,
-      }),
-    }),
   session: () => request<AdminSession>("/auth/session"),
   catalog: () => request<PublicService[]>("/v1/catalog"),
   apiTokens: () => request<ApiToken[]>("/admin/api-tokens"),
@@ -150,6 +138,13 @@ export const api = {
     request<WebhookConfig>(`/admin/services/${serviceId}/webhook`, {
       method: "DELETE",
     }),
+  serviceCallPolicy: (id: string) =>
+    request<ServiceCallPolicy>(`/admin/services/${id}/callers`),
+  setServiceCallPolicy: (id: string, version: string, grants: ServiceGrant[]) =>
+    request<ServiceCallPolicy>(`/admin/services/${id}/callers`, {
+      method: "PUT", body: JSON.stringify({ expected_version: version, grants }),
+    }),
+  serviceCalls: (id: string) => request<ServiceCall[]>(`/admin/invocations/${id}/calls`),
   config: (id: string, revision?: string) =>
     request<ConfigForm>(`/admin/services/${id}/config${revision ? "?revision_id=" + revision : ""}`),
   configVersions: (id: string, before?: number) =>

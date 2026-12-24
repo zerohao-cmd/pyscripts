@@ -4,7 +4,7 @@
 # Apply after installing the KubeRay operator:
 #   kubectl apply -k deploy/k8s/overlays/lan
 #
-# The control-plane deployment should use:
+# Enable the following control-plane fields in CodeConfig:
 #   PYSCRIPTS_RAY_ADDRESS=ray://pyscripts-ray-head-svc.pyscripts.svc.cluster.local:10001
 #   PYSCRIPTS_KUBERAY_CLUSTER_NAME=pyscripts-ray
 #   PYSCRIPTS_KUBERNETES_NAMESPACE=pyscripts

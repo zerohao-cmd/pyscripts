@@ -29,8 +29,11 @@ from .hook import (
     RemoteCallContextError,
     RemoteCallError,
     RemoteFunc,
+    ServiceCallError,
+    ServiceProxy,
     TaskType,
     hook,
+    service,
     use_remote_call_backend,
 )
 
@@ -57,6 +60,8 @@ __all__ = [
     "RemoteCallContextError",
     "RemoteCallError",
     "RemoteFunc",
+    "ServiceCallError",
+    "ServiceProxy",
     "Sfixed32",
     "Sfixed64",
     "Sint32",
@@ -67,6 +72,7 @@ __all__ = [
     "Uint64",
     "config",
     "hook",
+    "service",
     "to_schema",
     "use_remote_call_backend",
 ]

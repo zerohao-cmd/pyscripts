@@ -18,6 +18,27 @@ async def calculate(a: Int32, b: Int32) -> Int32:
     return await add.remote_call(a, b)
 ```
 
+## Request timeout
+
+With `pyscripts-hook>=0.2.2`, set `time_out` to a finite positive number of
+seconds on an IO or Compute endpoint. Fractional seconds are supported.
+
+```python
+from sc_hook import Int64, IOType, hook
+
+
+@hook(io_types=[IOType.Rest, IOType.Grpc], time_out=30)
+async def echo(value: Int64) -> Int64:
+    return value
+```
+
+Omit `time_out` or use `None` to inherit `PYSCRIPTS_INVOCATION_TIMEOUT_SECONDS`
+from CodeConfig (default 300 seconds). An explicit value can be shorter or
+longer than the global setting. Publish and activate the revision to apply it.
+The platform enforces the deadline during dispatch and execution. Scheduled
+`remote_call` children are also limited by the remaining parent budget.
+Direct Python calls keep their usual local behavior.
+
 ## Service configuration
 
 Version 0.2 adds `@config`. Use one plain class per service and declare each
@@ -83,8 +104,32 @@ with use_remote_call_backend(ray_backend):
     result = await calculate(1, 2)
 ```
 
-The Hook package does not import Ray directly. This keeps endpoint packages
-lightweight and ensures the control plane remains responsible for scheduling.
+The Hook package does not import Ray directly.
+
+### Cross-service calls
+
+Starting with `pyscripts-hook 0.2.1`, export a function with
+`@hook(io_types=[IOType.Service])` and grant access in the target service's
+**跨服务调用** panel. Only an IO Hook can call the target. The target can be IO
+or Compute.
+
+```python
+from sc_hook import IOType, Int64, hook, service
+
+math = service("math-core")
+
+@hook(io_types=[IOType.Rest])
+async def total(a: Int64, b: Int64) -> Int64:
+    return await math.add.remote_call(a, b=b)
+```
+
+The proxy is lazy. Use `math["add-one"]` for IDs containing hyphens.
+A service call requires a runtime backend, including in local tests. A test
+adapter can implement the existing `remote_call` method plus an async
+`call_service(name, endpoint, args, kwargs)` method. Catch `ServiceCallError`
+at the call site and inspect its `code`. Each downstream service uses its own
+pinned release and configuration. Child logs are available to administrators
+on the root invocation. See the [example](../USER_GUIDE.md#跨服务调用).
 
 ## Date, time, and Arrow Table values
 

@@ -8,15 +8,14 @@
 
 ## 1. 进入平台
 
-向部署人员获取管理页面地址、业务 HTTP/gRPC 地址及初始管理员密码。
-本机默认管理地址为 `http://127.0.0.1:8000`，实际部署可能使用域名或其他端口。
+向部署人员获取管理页面地址和业务 HTTP/gRPC 地址，确认组织账号已加入 Authentik 中的平台管理员组（默认 `pyscripts-admin`）。
 
-- 管理页面只有一个固定账户 `admin`，登录时只输入密码。
-- 左侧包括“概览”“服务”“运行环境”“API Token”“调用记录”。
-- 点击左下角“修改密码”，输入当前密码及至少 12 个字符的新密码；修改后所有管理员会话失效，需要重新登录。
-- `/api-docs` 是公开的业务接口文档，无需登录，可查看参数、返回值结构及允许的调用方式。
+1. 打开管理页面，点击「使用 Authentik 登录」，在 Authentik 完成身份验证。
+2. 返回控制台后，在左下角确认当前用户名。若提示登录未获授权，请联系管理员检查组成员和应用访问权限。
+3. 使用完毕后点击「退出」结束当前控制台会话。共享设备上还需退出 Authentik，否则下次可能自动登录。
 
-管理员登录用于操作平台，不能替代业务调用 Token。初始密码由部署人员设置，没有通用默认密码。
+管理端没有本地密码入口。会话默认 8 小时后过期，过期后重新登录即可。
+业务 REST 和 gRPC 调用仍需 API Token。`/api-docs` 公开展示接口参数、返回值和调用方式，无需登录。
 
 ## 2. 创建运行环境
 
@@ -102,6 +101,28 @@ async def add(a: Int64, b: Int64) -> Int64:
 业务开发环境需要能导入 `sc_hook`，可从你们的包源安装 `pyscripts-hook`。
 本地可用 `asyncio.run(add(1, 2))` 验证返回 `3`；这只验证本地逻辑，不等于远程调度已通过测试。
 
+### 设置单个接口的请求超时
+
+从 `pyscripts-hook 0.2.2` 起，可在 IO 或 Compute 接口的 `@hook` 中填写 `time_out`，单位为秒。
+
+```python
+from sc_hook import IOType, Int64, hook
+
+
+@hook(io_types=[IOType.Rest, IOType.Grpc], time_out=30)
+async def echo(value: Int64) -> Int64:
+    return value
+```
+
+示例中的 REST 和 gRPC 请求均使用 30 秒。可以填写正数小数，如 `0.5`。
+省略参数或填写 `None` 时继承 CodeConfig 的 `PYSCRIPTS_INVOCATION_TIMEOUT_SECONDS`，默认 300 秒。
+接口可以设置更短或更长的时间。发布并激活新版本后，在「服务 → 概览 → Endpoint」查看生效值和来源。
+Web 管理端只读显示，修改接口超时需重新发布代码。
+
+超时从网关调用调度器开始计时，包括调度等待和脚本执行。客户端设置的更短等待时间仍然有效。
+内部 `remote_call` 同时受被调接口超时和上游剩余时间限制。根请求超时后 REST 返回 HTTP 504，
+gRPC 返回 `DEADLINE_EXCEEDED`，调用记录标为 `TIMED_OUT`。超时前已产生的外部副作用可能保留。
+
 ## 4. 注册与发布服务
 
 进入“服务”，点击“注册服务”：
@@ -115,6 +136,36 @@ async def add(a: Int64, b: Int64) -> Int64:
 平台自动读取仓库中的运行环境、检查 Python/依赖兼容性、发现 Hook 接口，并生成
 Revision、Artifact、digest 和 gRPC Proto。无需手动上传这些文件或指定 Revision。
 发布成功后查看服务状态、Endpoint 和发布历史；本例的公共接口是 `add`，内部 `add_compute` 不公开给调用者。
+
+### 跨服务调用
+
+例如，服务 `order-api` 需要调用 `math-core` 的加法接口。两边都使用 `pyscripts-hook>=0.2.1,<0.3`。先发布目标服务 `math-core`。
+
+```python
+from sc_hook import IOType, Int64, hook
+
+@hook(io_types=[IOType.Service])
+def add(a: Int64, b: Int64) -> Int64:
+    return a + b
+```
+
+在调用方 `order-api` 中引用目标服务。可以把代理放在模块顶层，导入时不会连接集群。
+
+```python
+from sc_hook import IOType, Int64, hook, service
+
+math = service("math-core")
+
+@hook(io_types=[IOType.Rest, IOType.Grpc])
+async def total(a: Int64, b: Int64) -> Int64:
+    return await math.add.remote_call(a=a, b=b)
+```
+
+1. 发布调用方，打开 **服务 → math-core → 概览 → 跨服务调用**。在 `add` 下勾选 `order-api`，点击「保存授权」。新接口默认拒绝所有调用方。
+2. 通过 REST 或 gRPC 调用 `order-api.total`。传入 `a=1`、`b=2` 时应返回 `3`。业务 Token 只用于入口鉴权。上例的 `math-core.add` 不出现在公共 API 文档中。
+3. 在「最近调用」中打开根请求，展开「跨服务调用」查看下游耗时、状态、代码、运行环境、配置版本和输出。子调用日志只在管理端显示。需要撤权时，取消勾选并保存。
+
+只有异步 IO Hook 可以发起调用。目标可以是异步 IO 或同步 Compute。若端点 ID 带连字符，使用 `await math["add-one"].remote_call(value=1)`。每次根请求首次调用下游时固定该服务的版本，后续调用仍会检查服务状态和授权。停服或撤权后，已开始的调用可以完成，新的调用会被拒绝。查看 [调用约束与错误码](./pyproject_interface.md#跨服务-remote_call)。
 
 ### 服务配置
 

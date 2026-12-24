@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
+from oidc_provider import login_admin
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 from pydantic import SecretStr
@@ -20,14 +21,6 @@ from pyscripts.runtime.profiles import (
     materialize_runtime_env,
     validate_project_compatibility,
 )
-
-
-def login_admin(client: TestClient) -> None:
-    response = client.post(
-        "/auth/login",
-        json={"password": "test-admin-password"},
-    )
-    assert response.status_code == 200, response.text
 
 
 class FakeRuntimeValidator:

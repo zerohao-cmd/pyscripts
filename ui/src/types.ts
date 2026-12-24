@@ -50,12 +50,14 @@ export interface Endpoint {
   id: string;
   task_type: "io" | "compute";
   entrypoint: string;
-  io_type?: ("rest" | "grpc" | "inner")[];
+  io_type?: ("rest" | "grpc" | "inner" | "service")[];
   response_schema?: Record<string, unknown>;
   grpc?: GrpcEndpoint | null;
   num_cpus?: number | null;
   num_gpus?: number | null;
   log_retention_count?: number;
+  time_out?: number | Record<string, unknown>;
+  $time_out?: number;
   [parameter: string]: unknown;
 }
 
@@ -83,6 +85,7 @@ export interface Revision {
 }
 
 export interface ServiceDetail extends Service {
+  invocation_timeout_seconds: number;
   revision_count: number;
   active_revision: Revision | null;
   endpoints: Endpoint[];
@@ -132,6 +135,8 @@ export interface Contract {
 }
 
 export interface AdminSession {
+  user_id: string;
+  email: string | null;
   username: string;
   expires_at: string;
 }
@@ -294,4 +299,34 @@ export interface Release extends HistoryItem {
   runtime_profile: string;
   config_version_id: string | null;
   config_version: number | null;
+}
+
+export interface ServiceGrant {
+  caller_id: string;
+  endpoint_id: string;
+}
+
+export interface ServiceCallPolicy {
+  version: string;
+  active_revision_id: string | null;
+  endpoints: string[];
+  callers: { id: string; name: string }[];
+  grants: ServiceGrant[];
+  outgoing: { service: string; endpoint_id: string }[];
+}
+
+export interface ServiceCall {
+  id: string;
+  parent_id: string;
+  depth: number;
+  service: string;
+  endpoint: string;
+  status: string;
+  code?: string;
+  revision?: string;
+  runtime_profile?: string;
+  config_version_id?: string | null;
+  duration_ms: number;
+  logs?: Pick<InvocationLog, "stream" | "content">[];
+  logs_truncated?: boolean;
 }

@@ -1,0 +1,152 @@
+import asyncio
+import time
+import uuid
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+from pydantic import SecretStr
+
+from pyscripts.config import Settings
+from pyscripts.runtime import router
+from pyscripts.runtime.directory import PoolOverloadedError
+from pyscripts.runtime.output import ExecutionOutcome
+from pyscripts.runtime.target import ResolvedEndpoint
+
+
+def target(name: str, task_type: str) -> ResolvedEndpoint:
+    return ResolvedEndpoint(
+        service_id=uuid.uuid4(),
+        service_name=name,
+        revision="v1",
+        revision_id=uuid.uuid4(),
+        artifact_uri="file:///tmp/example",
+        artifact_digest="a" * 64,
+        runtime_profile="pool@1",
+        environment_digest="pool1",
+        endpoint_manifest=[
+            {
+                "id": "run",
+                "entrypoint": "app:run",
+                "task_type": task_type,
+                "io_type": ["service"],
+                "x": {"type": "Int64"},
+                "response_schema": {"type": "Int64"},
+            }
+        ],
+        endpoint_id="run",
+        task_type=task_type,
+        entrypoint="app:run",
+        io_type=("service",),
+        parameter_order=("x",),
+    )
+
+
+async def test_router_limits_identity_and_pinning(monkeypatch):
+    settings = Settings(database_url=SecretStr("sqlite+aiosqlite:///:memory:"))
+    caller = target("caller", "io")
+    first = target("backend", "compute")
+    second = replace(
+        first,
+        revision="v2",
+        revision_id=uuid.uuid4(),
+        runtime_profile="pool@2",
+        environment_digest="pool2",
+    )
+
+    def registry(endpoint, ttl=30):
+        return router.Registry(
+            {"backend": {"run": endpoint}},
+            {(caller.service_id, endpoint.service_id, "run")},
+            time.time() + ttl,
+        )
+
+    scheduler = router.ServiceRouter(settings, "owner", registry(first, ttl=-1))
+    monkeypatch.setattr(
+        router.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(current_actor=object()),
+    )
+    captured = []
+    seen = []
+
+    async def fake_execute(
+        endpoint, request_id, params, *, dispatch=None, internal_depth=0
+    ):
+        if endpoint is not caller:
+            seen.append((endpoint.revision, endpoint.runtime_profile))
+            return ExecutionOutcome(succeeded=True, value=params["x"])
+        captured.append(dispatch.token)
+
+        async def call(depth=0):
+            return await scheduler.call(
+                dispatch.token, "backend", "run", (1,), {}, depth
+            )
+
+        assert (await call()).code == "UNAVAILABLE"
+        await scheduler.publish("owner", registry(first))
+        assert (await call(router.MAX_DEPTH)).code == "DEPTH_EXCEEDED"
+        assert (await call()).value == 1
+        await scheduler.publish("owner", registry(second))
+        assert await scheduler.in_use("owner", first.service_id)
+        assert not await scheduler.retire("owner", "pool1", 1)
+        values = await asyncio.gather(call(), call())
+        assert [v.value for v in values] == [1, 1]
+        # A service recreated under the same name cannot inherit a pinned identity.
+        await scheduler.publish(
+            "owner", registry(replace(second, service_id=uuid.uuid4()))
+        )
+        assert (await call()).code == "VERSION_MISMATCH"
+        monkeypatch.setattr(router, "MAX_CALLS", 1)
+        assert (await call()).code == "CALL_LIMIT"
+        return ExecutionOutcome(succeeded=True, value=10)
+
+    monkeypatch.setattr(scheduler.scheduler, "execute", fake_execute)
+    try:
+        with pytest.raises(PermissionError):
+            await scheduler.publish("bad", registry(first))
+        outcome, trace = await scheduler.execute(
+            "owner", caller, uuid.uuid4(), {}, False, time.time() + 10
+        )
+        assert outcome.value == 10
+        assert seen == [("v1", "pool@1")] * 3
+        assert len({entry["id"] for entry in trace}) == len(trace)
+        assert not await scheduler.in_use("owner", first.service_id)
+        assert not scheduler.roots and not scheduler.callers
+        stale = await scheduler.call(captured[0], "backend", "run", (1,), {}, 0)
+        assert stale.code == "PERMISSION_DENIED"
+    finally:
+        await scheduler.close("owner")
+
+
+async def test_full_pool_rejects_child_instead_of_waiting_for_parent(monkeypatch):
+    settings = Settings(
+        database_url=SecretStr("sqlite+aiosqlite:///:memory:"),
+        actor_max_per_profile=1,
+        actor_max_io=1,
+        actor_target_io_concurrency=1,
+    )
+    scheduler = router.ServiceRouter(settings, "owner", router.Registry({}, set(), 0))
+    pool = scheduler.scheduler
+
+    async def reject(*args):
+        return None
+
+    async def full_pool(profile):
+        from pyscripts.runtime.directory import ActorCandidate
+
+        handle = SimpleNamespace(try_reserve=SimpleNamespace(remote=reject))
+        return [ActorCandidate(0, handle, {"state": "SATURATED_IO", "active_io": 1})]
+
+    async def no_more_replicas(profile, desired):
+        return []
+
+    monkeypatch.setattr(pool, "_pool_snapshot", full_pool)
+    monkeypatch.setattr(pool, "_schedule_actor_count", no_more_replicas)
+    try:
+        with pytest.raises(PoolOverloadedError):
+            await asyncio.wait_for(
+                pool.reserve(target("backend", "io"), uuid.uuid4(), nested=True), 1
+            )
+    finally:
+        await scheduler.close("owner")

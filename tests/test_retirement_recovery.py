@@ -7,7 +7,8 @@ from pydantic import SecretStr
 from pyscripts import api
 from pyscripts.api import create_app
 from pyscripts.config import Settings
-from test_runtime_profiles import FakeRuntimeValidator, login_admin
+from oidc_provider import login_admin
+from test_runtime_profiles import FakeRuntimeValidator
 
 
 class Retirer:

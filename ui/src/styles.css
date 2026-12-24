@@ -99,8 +99,9 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .environment { display: flex; align-items: center; gap: 10px; }
 .environment strong { font-size: 13px; font-weight: 650; }
 .admin-identity { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.admin-identity > div { display: grid; gap: 2px; }
-.admin-identity strong { font-size: 13px; }
+.admin-identity > div { display: grid; min-width: 0; gap: 2px; }
+.admin-identity button { flex: none; }
+.admin-identity strong { overflow: hidden; font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
 .admin-identity span { color: var(--faint); font-size: 11px; }
 .health-dot {
   display: inline-block;
@@ -402,9 +403,8 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .auth-copy p { color: var(--muted); font-size: 14px; }
 .auth-form { display: grid; gap: 16px; }
 .auth-form .button { margin-top: 5px; }
-.auth-account { display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding: 0 13px; border: 1px solid var(--border); border-radius: 8px; background: rgb(255 255 255 / 2%); }
-.auth-account span { color: var(--muted); font-size: 12px; }
-.auth-account strong { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--mint); font-size: 13px; }
+.auth-notice { color: var(--muted); line-height: 1.6; font-size: 13px; }
+.auth-form a { text-decoration: none; }
 .auth-public-link { display: flex; align-items: center; justify-content: center; gap: 4px; color: var(--muted); font-size: 12px; }
 .auth-public-link:hover { color: var(--mint); }
 
@@ -672,3 +672,18 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .config-panel .section-heading > span { text-align: left; }
   .config-panel select { margin: 4px 0; }
 }
+
+.call-policy { border-block: 1px solid var(--border); }
+.call-policy p, .call-policy small, .call-trace { font-size: 12px; color: var(--muted); line-height: 1.7; }
+.call-policy .endpoint-grid { margin: 12px 0; }
+.call-policy .endpoint-card { max-height: 240px; overflow: auto; display: grid; align-content: start; gap: 8px; }
+.call-policy label { display: flex; align-items: center; gap: 8px; cursor: pointer; overflow-wrap: anywhere; font: 12px ui-monospace, monospace; }
+.call-policy input[type="checkbox"] { margin: 0; flex: none; width: 15px; height: 15px; accent-color: var(--mint); }
+.call-policy footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.call-policy .section-heading, .call-policy footer > div { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.call-policy code, .call-trace code { color: var(--mint); overflow-wrap: anywhere; }
+.call-trace { display: grid; gap: 6px; overflow-wrap: anywhere; max-height: 300px; overflow-y: auto; }
+.call-trace details { padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.call-trace summary { cursor: pointer; color: var(--text); }
+.call-trace summary strong { color: var(--amber); }
+.call-trace pre { white-space: pre-wrap; margin: 8px 0; }

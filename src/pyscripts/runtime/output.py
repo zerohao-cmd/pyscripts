@@ -6,7 +6,7 @@ import threading
 import traceback as traceback_module
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Iterator, Literal, TextIO
 
@@ -31,6 +31,7 @@ class ExecutionOutcome:
     error_type: str | None = None
     error_message: str | None = None
     traceback: str | None = None
+    service_calls: list[dict[str, Any]] | None = field(default=None, repr=False)
 
     @classmethod
     def success(cls, value: Any, capture: CaptureBuffer) -> ExecutionOutcome:
@@ -61,16 +62,7 @@ class ExecutionOutcome:
         )
 
     def with_value(self, value: Any) -> ExecutionOutcome:
-        return ExecutionOutcome(
-            succeeded=self.succeeded,
-            value=value,
-            logs=self.logs,
-            log_bytes=self.log_bytes,
-            logs_truncated=self.logs_truncated,
-            error_type=self.error_type,
-            error_message=self.error_message,
-            traceback=self.traceback,
-        )
+        return replace(self, value=value)
 
 
 @dataclass(slots=True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import importlib
+import inspect
 import shutil
 import sys
 import tempfile
@@ -195,12 +196,24 @@ def _discover_hook_endpoints(
                 if value.func.__module__ != module.__name__:
                     continue
                 transports = [item.value for item in value.io_types]
+                signature = None
+                if "service" in transports:
+                    parameters = inspect.signature(value).parameters.values()
+                    # JSONB does not preserve object key order. Store positional
+                    # order explicitly and let the target apply its own defaults.
+                    signature = {
+                        "positional": [p.name for p in parameters
+                                       if p.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD],
+                        "optional": [p.name for p in parameters
+                                     if p.default is not inspect.Parameter.empty],
+                    }
                 endpoints.append(
                     EndpointSpec(
                         id=value.endpoint_id,
                         task_type=value.task_type.value,
                         entrypoint=f"{module_name}:{attribute}",
                         io_type=transports,
+                        service_signature=signature,
                         parameters={
                             name: to_schema(data_type)
                             for name, data_type in value.params_type.items()
@@ -208,6 +221,7 @@ def _discover_hook_endpoints(
                         response_schema=to_schema(value.return_type),
                         num_cpus=value.num_cpus,
                         num_gpus=value.num_gpus,
+                        time_out=value.time_out,
                     )
                 )
     finally:
@@ -253,6 +267,10 @@ def _build_interface(
     required = {"hook", "remote_call"}
     if name:
         required.add("config")
+    if any("service" in endpoint.io_type for endpoint in endpoints):
+        required.add("service_call")
+    if any(endpoint.time_out is not None for endpoint in endpoints):
+        required.add("endpoint_timeout")
     if not CAPABILITIES.issuperset(required):
         raise InterfaceMetadataError("incompatible pyscripts-hook capabilities")
     try:

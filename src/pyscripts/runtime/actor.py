@@ -6,13 +6,14 @@ from pathlib import Path
 from typing import Any
 
 import ray
-from sc_hook import RemoteFunc
+from sc_hook import RemoteFunc, ServiceCallError
 from sc_hook._config import ConfigSnapshot
 
 from pyscripts.runtime.admission import AdmissionController
 from pyscripts.runtime.compute import ComputeTask
 from pyscripts.runtime.loader import EndpointDefinition, VersionedRuntime
 from pyscripts.runtime.output import ExecutionOutcome, replay_captured_output
+from pyscripts.runtime.target import ServiceDispatch
 
 
 class InternalRemoteCallError(RuntimeError):
@@ -33,6 +34,7 @@ class ActorRemoteCallBackend:
         revision: str,
         context: dict[str, Any],
         config_snapshot: ConfigSnapshot | None = None,
+        dispatch: ServiceDispatch | None = None,
         artifact_uri: str,
         artifact_digest: str,
         endpoint_manifest: list[dict[str, Any]],
@@ -54,6 +56,7 @@ class ActorRemoteCallBackend:
         self.revision = revision
         self.context = context
         self.config_snapshot = config_snapshot
+        self.dispatch = dispatch
         self.artifact_uri = artifact_uri
         self.artifact_digest = artifact_digest
         self.endpoint_manifest = endpoint_manifest
@@ -66,6 +69,26 @@ class ActorRemoteCallBackend:
         self.worker_pool_label_key = worker_pool_label_key
         self.compute_task_num_cpus = compute_task_num_cpus
         self.compute_task_num_gpus = compute_task_num_gpus
+
+    async def call_service(
+        self, name: str, endpoint_id: str, args: tuple[Any, ...], kwargs: Mapping[str, Any]
+    ) -> Any:
+        if self.dispatch is None:
+            raise ServiceCallError("UNAVAILABLE", "no service router bound to this invocation")
+        reference = self.dispatch.router.call.remote(
+            self.dispatch.token, name, endpoint_id, args, dict(kwargs),
+            int(self.context.get("internal_call_depth", 0)),
+        )
+        try:
+            reply = await reference
+        except asyncio.CancelledError:
+            ray.cancel(reference, recursive=False)
+            raise
+        except ray.exceptions.RayError:
+            raise ServiceCallError("UNAVAILABLE", "service router unavailable") from None
+        if reply.code:
+            raise ServiceCallError(reply.code, reply.message)
+        return reply.value
 
     async def remote_call(
         self,
@@ -97,6 +120,19 @@ class ActorRemoteCallBackend:
             "internal_call_depth": depth,
         }
 
+        timeout = definition.time_out
+        if timeout is None and self.dispatch is not None:
+            timeout = self.dispatch.invocation_timeout_seconds
+        # Cancellation from the parent still interrupts the entire nested call.
+        async with asyncio.timeout(timeout):
+            return await self._execute_child(definition, child_context, payload)
+
+    async def _execute_child(
+        self,
+        definition: EndpointDefinition,
+        child_context: dict[str, Any],
+        payload: dict[str, Any],
+    ) -> Any:
         if definition.task_type == "io":
             child_backend = self._with_context(child_context)
             result = await self.runtime.execute(
@@ -176,6 +212,7 @@ class ActorRemoteCallBackend:
             revision=self.revision,
             context=context,
             config_snapshot=self.config_snapshot,
+            dispatch=self.dispatch,
             artifact_uri=self.artifact_uri,
             artifact_digest=self.artifact_digest,
             endpoint_manifest=self.endpoint_manifest,
@@ -258,6 +295,7 @@ class UnifiedActor:
         artifact_digest: str,
         endpoint_manifest: list[dict[str, Any]],
         config_snapshot: ConfigSnapshot | None = None,
+        dispatch: ServiceDispatch | None = None,
     ) -> Any:
         lease = await self.admission.start(lease_id)
         task = asyncio.current_task()
@@ -282,6 +320,7 @@ class UnifiedActor:
                 service=lease.service,
                 revision=lease.revision,
                 context=dict(context),
+                dispatch=dispatch,
                 config_snapshot=config_snapshot,
                 artifact_uri=artifact_uri,
                 artifact_digest=artifact_digest,
@@ -323,6 +362,7 @@ class UnifiedActor:
         artifact_digest: str,
         endpoint_manifest: list[dict[str, Any]],
         config_snapshot: ConfigSnapshot | None = None,
+        dispatch: ServiceDispatch | None = None,
     ) -> Any:
         lease = await self.admission.start(lease_id)
         task = asyncio.current_task()
@@ -347,6 +387,7 @@ class UnifiedActor:
                 service=lease.service,
                 revision=lease.revision,
                 context=dict(context),
+                dispatch=dispatch,
                 config_snapshot=config_snapshot,
                 artifact_uri=artifact_uri,
                 artifact_digest=artifact_digest,

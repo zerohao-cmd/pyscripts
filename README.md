@@ -27,8 +27,9 @@ into the same actor while retaining isolated Python module namespaces.
 
 Declare a service's runtime fields with [`@config`](./pyscripts_hook/README.md#service-configuration).
 After the first sync, open **服务 → 配置** and provide the production values.
-The gateway binds one immutable version per REST or gRPC invocation, including
-nested calls. Use `pyscripts-db --init` before upgrading the gateway and review
+Each service uses one immutable configuration per REST or gRPC invocation.
+Same-service calls inherit it. The first call to each downstream service pins
+that service’s own code, runtime and configuration for the request. Use `pyscripts-db --init` before upgrading the gateway and review
 the [deployment and rollback notes](./CONFIG_PLAN.md#82-上线与回退).
 
 ## Configuration
@@ -36,16 +37,32 @@ the [deployment and rollback notes](./CONFIG_PLAN.md#82-上线与回退).
 项目部署步骤见 [deploy/README.md](./deploy/README.md)：准备数据库和对象存储、
 构建 Dockerfile 镜像、在 Kubernetes/K3s 启动网关和 Ray 集群、发布服务及验证调用。
 
-Copy `.env.example` to `.env` and provide the database password locally. Do
-not commit `.env`.
+The gateway, Ray startup check and database CLI load their platform settings
+from [CodeConfig](https://local-codeconfig.shrx.shop) at startup. Enable the
+[platform fields](deploy/CODECONFIG.md) for the target environment, including
+database credentials and [Authentik settings](#management-console-sign-in).
+Supply both variables through the process environment. For an interactive Bash
+session, enter the application's `cfg_` token at the hidden prompt.
+
+```bash
+export CONFIG_BASE_URL=https://local-codeconfig.shrx.shop
+read -rs -p 'CodeConfig application token > ' CONFIG_TOKEN
+printf '\n'
+export CONFIG_TOKEN
+```
+
+Both variables are mandatory. The application ignores `.env` files and local
+`PYSCRIPTS_*` variables. A failed read or an empty configuration stops startup.
+Each process uses one snapshot until restart. Per-service SDK `@config` values
+continue to use the service release and versioning workflow.
 
 The configured PostgreSQL database must already exist. For the current test
 environment the assumed database name is `pyscripts`; override it with
 `PYSCRIPTS_DATABASE_NAME` if the server uses a different name.
 
-For local Ray development without labeled KubeRay workers, set:
+For local Ray development without labeled workers, enable these fields in the development CodeConfig configuration.
 
-```dotenv
+```text
 PYSCRIPTS_RAY_ADDRESS=local
 PYSCRIPTS_RAY_USE_LABEL_SELECTOR=false
 ```
@@ -63,13 +80,10 @@ uv run uvicorn pyscripts.api:app --reload
 正式部署统一使用 Kubernetes/K3s。Dockerfile 构建网关镜像（包含 Web UI），
 Kustomize 部署网关、RayCluster、认证、Service 和健康探针。
 PostgreSQL 和 S3 使用已有服务；具体步骤见 [部署指南](./deploy/README.md)。
-平台进程配置统一使用 dotenv `.env`：原生从启动目录读取，K8s 通过 Secret
-只读挂载到 `/app/.env`，两种方式使用相同语法和配置模型。
+先按[配置 CodeConfig](deploy/README.md#codeconfig)的步骤创建 `pyscripts-codeconfig` Secret。
+网关与 Ray 启动检查容器通过 Secret 引用获取 `CONFIG_BASE_URL` 和 `CONFIG_TOKEN`。
 
 ```bash
-# Configure credentials and the image name/tag first; install KubeRay as documented.
-cp -n deploy/k8s/base/.env.example deploy/k8s/base/.env
-chmod 600 deploy/k8s/base/.env
 kubectl apply -k deploy/k8s/overlays/lan
 kubectl -n pyscripts rollout status deployment/pyscripts --timeout=900s
 ```
@@ -92,9 +106,8 @@ uv run --no-sync pytest
 
 原生进程启动测试使用临时 SQLite 和独立端口，不改现有 PostgreSQL 或运行中的服务；
 Ray 集成测试实际执行 Actor 和 Compute Task。
-原生手工调试使用项目根目录 `.env.example`，本地 Ray 设置
-`PYSCRIPTS_RAY_ADDRESS=local`、`PYSCRIPTS_RAY_USE_LABEL_SELECTOR=false`。
-正式 K8s 凭据模板为 `deploy/k8s/base/.env.example`，不要混用两种环境文件。
+自动化测试通过独立的模拟 CodeConfig 服务读取测试数据。原生调试和 K8s 部署的集群地址、
+节点标签和容器目录参考[环境差异](deploy/CODECONFIG.md#环境差异)。
 
 Service registration and repository URL updates accept only HTTP or HTTPS Git
 addresses, such as `https://git.example.com/team/orders.git`. SSH, `git://`,
@@ -133,16 +146,26 @@ requires additional coordination for publication, pool scaling, and local limits
 Run `uv run pyscripts-db` without `--init` for a read-only connectivity and
 table check.
 
-### Administrator account
+### Management console sign-in
 
-The management console has exactly one fixed account named `admin`; the login
-form only asks for its password. `PYSCRIPTS_ADMIN_PASSWORD` bootstraps the
-credential only when the database does not contain an administrator record.
-After initialization, the Web console's password-change action stores a salted
-scrypt hash in PostgreSQL, and the environment password no longer overrides it.
-Changing the password increments the credential session version and immediately
-invalidates every existing administrator cookie. Keep
-`PYSCRIPTS_ADMIN_SESSION_SECRET` stable and provide at least 32 random characters.
+The console uses Authentik OpenID Connect exclusively. Configure a confidential
+client with an RSA signing certificate, enable claims in the ID token and grant
+`openid profile email`. The ID token must carry a `groups` array containing
+`PYSCRIPTS_OIDC_ADMIN_GROUP` (default `pyscripts-admin`). Set the HTTPS issuer
+exactly as published, including the trailing slash, in `PYSCRIPTS_OIDC_ISSUER`.
+Set `PYSCRIPTS_OIDC_CLIENT_ID` and `PYSCRIPTS_OIDC_CLIENT_SECRET` in CodeConfig.
+
+Set `PYSCRIPTS_PUBLIC_BASE_URL` to the browser-facing Web origin. Register its
+exact `/auth/oidc/callback` URL in Authentik. Generate
+`PYSCRIPTS_ADMIN_SESSION_SECRET` with `openssl rand -hex 32` and keep it stable.
+Missing settings disable management access. The old password and cookies no
+longer work. Run `pyscripts-db --init` if automatic schema creation is off.
+
+The gateway exchanges the authorization code using PKCE, verifies the signed
+ID token and creates a revocable local session. Group membership is checked at
+sign-in. Sessions expire after eight hours by default. Signing out ends the
+local session only. See the [deployment guide](deploy/README.md#authentik-登录)
+for the HTTP deployment risks, Authentik configuration and upgrade steps.
 
 ### API access tokens
 
@@ -245,7 +268,7 @@ stored by digest under `contracts/proto/sha256/...` and
 `contracts/descriptors/sha256/...`. The contract build directory is only a
 scratch workspace; a process restart does not regenerate published contracts.
 
-Enable the store with:
+Enable these object store settings in CodeConfig.
 
 ```text
 PYSCRIPTS_OBJECT_STORE_ENABLED=true
@@ -294,10 +317,9 @@ it during temporary validation, interface discovery, and execution. For plain
 HTTP URLs, the host is added to pip's trusted hosts. Index URLs entered in the
 Web console cannot contain credentials.
 
-The existing `private` choice uses the platform-managed private index. Configure
-it on the control plane (or through a Kubernetes Secret):
+For the `private` package source, configure the following fields in CodeConfig.
 
-```dotenv
+```text
 PYSCRIPTS_PRIVATE_PIP_INDEX_URL=https://user:token@pypi.example.com/simple
 PYSCRIPTS_PRIVATE_PIP_EXTRA_INDEX_URLS=["https://mirror.example.com/simple"]
 PYSCRIPTS_PRIVATE_PIP_TRUSTED_HOSTS=[]
@@ -318,8 +340,7 @@ URL as a repository webhook with JSON payloads and Push events enabled:
 - Gitea: repository **Settings → Webhooks → Add Webhook → Gitea**.
 - GitLab: project **Settings → Webhooks**, paste the URL and select **Push events**.
 
-Set `PYSCRIPTS_PUBLIC_BASE_URL` when the API is behind an ingress or reverse
-proxy, otherwise generated URLs use the incoming admin request's origin. A
+Webhook links use the same `PYSCRIPTS_PUBLIC_BASE_URL` as OIDC sign-in. A
 token can be rotated or disabled from the same settings panel. Push delivery
 returns `202` immediately and synchronizes the repository in the background;
 when a branch is configured, Push events for every other branch are ignored.
@@ -423,8 +444,8 @@ def add(x: Int64, y: Int64) -> Int64:
     return x + y
 ```
 
-The decorator accepts `IOType.Rest`, `IOType.Grpc`, and internal-only
-`IOType.Inner` transports.
+The decorator accepts `IOType.Rest`, `IOType.Grpc`, `IOType.Inner` for private
+helpers and `IOType.Service` for authorized callers in the Ray cluster.
 REST wraps the flattened parameters in a JSON object, while generated gRPC maps
 the request message fields directly back to keyword arguments. Clients use the
 downloaded Proto to generate the ordinary service Stub and protobuf messages
@@ -469,6 +490,15 @@ The platform intentionally does not publish a language-specific SDK. Generate
 client code from the downloaded Proto with `protoc`, `grpc_tools.protoc`, Buf,
 or the standard generator for the target language.
 
+## Endpoint timeouts
+
+Use `@hook(io_types=[IOType.Rest, IOType.Grpc], time_out=30)` with
+`pyscripts-hook>=0.2.2` to set a request timeout in seconds for one endpoint.
+Omitting the argument inherits `PYSCRIPTS_INVOCATION_TIMEOUT_SECONDS` from
+CodeConfig (300 seconds by default). The console shows the effective timeout
+and its source. See the [Hook SDK](pyscripts_hook/README.md#request-timeout)
+for nested call behavior.
+
 ## IO Actor and Compute Task scheduling
 
 Execution is split by endpoint type:
@@ -498,10 +528,16 @@ Execution is split by endpoint type:
   cannot carry state into the next request. Dependencies remain in the immutable
   Runtime Env.
 - Cancelling or timing out a Compute invocation cancels its Ray ObjectRef.
-- Hook IO endpoints may `await target.remote_call(...)`. Calls remain pinned to
+- Hook IO endpoints may `await target.remote_call(...)` within a service. Calls remain pinned to
   the current Revision: Compute targets become nested Ray Tasks, while IO
   targets stay asynchronous inside the current Actor. Outside Ray the same
   code runs locally for normal script development.
+
+- For [cross-service calls](./USER_GUIDE.md#跨服务调用), use
+  `await service("math-core").add.remote_call(a=1, b=2)`. The target must export
+  `IOType.Service` and grant the calling service access. A job-owned Ray actor
+  handles discovery, authorization, scheduling and per-request snapshots.
+  The gateway publishes routing updates. Child calls use Ray directly.
 
 Every invocation records its execution kind, artifact digest, runtime-profile
 version, and environment digest. A retiring environment waits for both Actor

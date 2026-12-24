@@ -11,7 +11,7 @@ from sc_hook._config import ConfigSnapshot
 
 from pyscripts.runtime.loader import EndpointDefinition, VersionedRuntime
 
-Transport = Literal["http", "grpc"]
+Transport = Literal["http", "grpc", "internal"]
 
 _event_loop: asyncio.AbstractEventLoop | None = None
 _runtimes: dict[tuple[str, str, int, int, bool], VersionedRuntime] = {}

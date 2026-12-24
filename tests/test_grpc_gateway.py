@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import replace
 
@@ -207,6 +208,37 @@ async def test_dispatcher_requires_valid_api_token(tmp_path) -> None:
     assert failure_response == b"typed-failure-response"
     assert dict(failure_context.trailing_metadata)["pyscripts-status"] == "FAILED"
     await engine.dispose()
+
+
+async def test_grpc_deadline_uses_hook_before_global_default(tmp_path):
+    settings = Settings(database_url=SecretStr(f"sqlite+aiosqlite:///{tmp_path / 'timeout.db'}"))
+    engine = create_engine(settings)
+    await create_schema(engine)
+    factory = create_session_factory(engine)
+    value, token_hash, token_prefix = issue_api_token()
+    async with session_scope(factory) as session:
+        await PlatformRepository(session).create_api_token(
+            name="deadline", token_hash=token_hash, token_prefix=token_prefix
+        )
+
+    class SlowScheduler:
+        async def execute_grpc(self, target, request_id, payload):
+            await asyncio.sleep(0.1)
+            return b"ok"
+
+    async def invoke(override, default):
+        route = GrpcRoute("/examples.echo.v1.EchoService/Echo", replace(_target("v1"), time_out=override))
+        dispatcher = GrpcInvocationDispatcher(factory, SlowScheduler(), default)
+        return await dispatcher(route, b"body", FakeGrpcContext(f"Bearer {value}"))
+
+    try:
+        for override, default in [(0.02, 5), (None, 0.02)]:
+            with pytest.raises(GrpcAuthenticationError) as exc:
+                await invoke(override, default)
+            assert exc.value.code == grpc.StatusCode.DEADLINE_EXCEEDED
+        assert await invoke(5, 0.02) == b"ok"
+    finally:
+        await engine.dispose()
 
 
 async def _token_is_valid(factory, value: str) -> bool:

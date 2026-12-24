@@ -11,22 +11,22 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
 from anyio import CancelScope
 from fastapi import Depends, FastAPI, HTTPException, Request, status
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from pyscripts import config_api
+from pyscripts import auth, config_api, service_calls
 from pyscripts import service_config as configs
 from pyscripts.api_tokens import bearer_token, hash_api_token, issue_api_token
-from pyscripts.auth import AdminAuth, hash_admin_password, verify_admin_password
+from pyscripts.cluster_scheduler import ClusterScheduler as ProfilePoolScheduler
 from pyscripts.config import Settings, get_settings
 from pyscripts.contracts import ProtoContractPublisher
 from pyscripts.contracts.builder import ContractBuildError
@@ -42,7 +42,6 @@ from pyscripts.db import (
     session_scope,
 )
 from pyscripts.git_source import GitArtifactBuilder, GitSourceError
-from pyscripts.grpc_gateway.registry import GrpcRouteRegistry
 from pyscripts.grpc_gateway.server import (
     GrpcGateway,
     GrpcInvocationDispatcher,
@@ -71,7 +70,7 @@ from pyscripts.repository import (
     PlatformRepository,
     RuntimeProfileRecord,
 )
-from pyscripts.runtime.directory import PoolOverloadedError, ProfilePoolScheduler
+from pyscripts.runtime.directory import PoolOverloadedError
 from pyscripts.runtime.output import ExecutionOutcome
 from pyscripts.runtime.profiles import (
     RayRuntimeEnvironmentValidator,
@@ -88,9 +87,6 @@ from pyscripts.runtime.worker_pools import (
 )
 from pyscripts.schemas import (
     ActorPoolStatusResponse,
-    AdminLoginRequest,
-    AdminPasswordChangeRequest,
-    AdminSessionResponse,
     ApiTokenResponse,
     ContractResponse,
     CreateApiTokenRequest,
@@ -153,14 +149,8 @@ def create_app(
             await create_schema(engine)
         app.state.engine = engine
         app.state.session_factory = create_session_factory(engine)
-        admin_auth: AdminAuth = app.state.admin_auth
         async with session_scope(app.state.session_factory) as session:
             repository = PlatformRepository(session)
-            credential = await repository.get_admin_credential()
-            if credential is None and admin_auth.bootstrap_password is not None:
-                await repository.create_admin_credential(
-                    hash_admin_password(admin_auth.bootstrap_password)
-                )
             stopped_services = (
                 await repository.stop_services_with_unsupported_interfaces()
             )
@@ -176,6 +166,7 @@ def create_app(
         profile_scheduler = ProfilePoolScheduler(
             app_settings,
             artifact_store=app.state.artifact_store,
+            session_factory=app.state.session_factory,
         )
         profile_scheduler.start()
         app.state.profile_scheduler = profile_scheduler
@@ -197,7 +188,7 @@ def create_app(
         app.state.contract_publisher = ProtoContractPublisher(
             app_settings.contract_cache_root
         )
-        app.state.grpc_routes = GrpcRouteRegistry()
+        app.state.grpc_routes = service_calls.PlatformRoutes(profile_scheduler)
         await app.state.grpc_routes.refresh(app.state.session_factory)
         app.state.grpc_gateway = None
         app.state.grpc_route_refresh_task = None
@@ -214,13 +205,14 @@ def create_app(
                 dispatcher,
             )
             await app.state.grpc_gateway.start()
-            app.state.grpc_route_refresh_task = asyncio.create_task(
-                refresh_routes_forever(
-                    app.state.grpc_routes,
-                    app.state.session_factory,
-                    app_settings.grpc_route_refresh_seconds,
-                )
+        # Ray service discovery also needs renewal when native gRPC is disabled.
+        app.state.grpc_route_refresh_task = asyncio.create_task(
+            refresh_routes_forever(
+                app.state.grpc_routes,
+                app.state.session_factory,
+                min(app_settings.grpc_route_refresh_seconds, 10.0),
             )
+        )
 
         retirement_reconciler = asyncio.create_task(reconcile_retirements_forever())
         app.state.background_tasks.add(retirement_reconciler)
@@ -245,176 +237,9 @@ def create_app(
 
     app = FastAPI(title="pyscripts", version="0.1.0", lifespan=lifespan)
     config_api.install(app)
+    app.include_router(service_calls.router)
     app.state.settings = app_settings
-    app.state.admin_auth = AdminAuth(app_settings)
-
-    @app.middleware("http")
-    async def require_admin_session(request: Request, call_next: Any) -> Any:
-        if request.url.path.startswith("/admin/"):
-            auth: AdminAuth = request.app.state.admin_auth
-            if not auth.configured:
-                return JSONResponse(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    content={
-                        "detail": "administrator authentication is not configured"
-                    },
-                )
-            admin_session = auth.verify_session(
-                request.cookies.get(auth.cookie_name)
-            )
-            if admin_session is None:
-                return JSONResponse(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    content={"detail": "administrator login required"},
-                )
-            async with request.app.state.session_factory() as database_session:
-                credential = await PlatformRepository(
-                    database_session
-                ).get_admin_credential(admin_session.username)
-            if credential is None:
-                return JSONResponse(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    content={"detail": "administrator authentication is not configured"},
-                )
-            if credential.session_version != admin_session.credential_version:
-                return JSONResponse(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    content={"detail": "administrator login required"},
-                )
-            request.state.admin = admin_session
-        response = await call_next(request)
-        if request.url.path.startswith("/admin/"):
-            response.headers["Cache-Control"] = "no-store"
-        return response
-
-    @app.post("/auth/login", response_model=AdminSessionResponse)
-    async def login(
-        request: Request,
-        credentials: AdminLoginRequest,
-        session: SessionDependency,
-    ) -> JSONResponse:
-        auth: AdminAuth = request.app.state.admin_auth
-        if not auth.configured:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="administrator authentication is not configured",
-            )
-        credential = await PlatformRepository(session).get_admin_credential()
-        if credential is None:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="administrator authentication is not configured",
-            )
-        if not verify_admin_password(
-            credentials.password,
-            credential.password_hash,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="invalid administrator credentials",
-            )
-        token = auth.issue_session(credential.session_version)
-        admin_session = auth.verify_session(token)
-        assert admin_session is not None
-        response = JSONResponse(
-            AdminSessionResponse(
-                username=admin_session.username,
-                expires_at=datetime.fromtimestamp(admin_session.expires_at, UTC),
-            ).model_dump(mode="json")
-        )
-        response.set_cookie(
-            auth.cookie_name,
-            token,
-            max_age=auth.ttl_seconds,
-            httponly=True,
-            secure=auth.cookie_secure,
-            samesite="strict",
-            path="/",
-        )
-        return response
-
-    @app.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
-    async def logout(request: Request) -> Response:
-        response = Response(status_code=status.HTTP_204_NO_CONTENT)
-        auth: AdminAuth = request.app.state.admin_auth
-        response.delete_cookie(
-            auth.cookie_name,
-            httponly=True,
-            secure=auth.cookie_secure,
-            samesite="strict",
-            path="/",
-        )
-        return response
-
-    @app.get("/auth/session", response_model=AdminSessionResponse)
-    async def get_admin_session(
-        request: Request,
-        session: SessionDependency,
-    ) -> AdminSessionResponse:
-        auth: AdminAuth = request.app.state.admin_auth
-        if not auth.configured:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="administrator authentication is not configured",
-            )
-        admin_session = auth.verify_session(request.cookies.get(auth.cookie_name))
-        if admin_session is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="administrator login required",
-            )
-        credential = await PlatformRepository(session).get_admin_credential(
-            admin_session.username
-        )
-        if (
-            credential is None
-            or credential.session_version != admin_session.credential_version
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="administrator login required",
-            )
-        return AdminSessionResponse(
-            username=admin_session.username,
-            expires_at=datetime.fromtimestamp(admin_session.expires_at, UTC),
-        )
-
-    @app.post("/admin/password", status_code=status.HTTP_204_NO_CONTENT)
-    async def change_admin_password(
-        request: Request,
-        body: AdminPasswordChangeRequest,
-        session: SessionDependency,
-    ) -> Response:
-        async with session.begin():
-            repository = PlatformRepository(session)
-            credential = await repository.get_admin_credential(for_update=True)
-            if credential is None:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="administrator authentication is not configured",
-                )
-            if not verify_admin_password(
-                body.current_password,
-                credential.password_hash,
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="current password is incorrect",
-                )
-            await repository.update_admin_password(
-                credential,
-                hash_admin_password(body.new_password),
-            )
-        auth: AdminAuth = request.app.state.admin_auth
-        response = Response(status_code=status.HTTP_204_NO_CONTENT)
-        response.delete_cookie(
-            auth.cookie_name,
-            httponly=True,
-            secure=auth.cookie_secure,
-            samesite="strict",
-            path="/",
-        )
-        return response
+    auth.install(app, app_settings)
 
     @app.get("/health/live")
     async def live() -> dict[str, str]:
@@ -950,6 +775,7 @@ def create_app(
                 in ("PENDING", "REMOVAL_PENDING")
                 for r in revisions
             ),
+            invocation_timeout_seconds=app_settings.invocation_timeout_seconds,
             revision_count=len(revisions),
             active_revision=active_revision_response,
             endpoints=endpoints,
@@ -983,6 +809,9 @@ def create_app(
     ) -> Response:
         try:
             async with session.begin():
+                scheduler = app.state.profile_scheduler
+                if hasattr(scheduler, "in_use") and await scheduler.in_use(service_id):
+                    raise InvalidTransitionError("service is pinned by an active service call")
                 await PlatformRepository(session).delete_service(service_id)
         except NotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
@@ -2042,7 +1871,7 @@ def create_app(
                 request.app.state.profile_scheduler.execute(
                     target, request_id, params
                 ),
-                timeout=app_settings.invocation_timeout_seconds,
+                timeout=target.timeout_seconds(app_settings.invocation_timeout_seconds),
             )
         except asyncio.CancelledError:
             # Starlette middleware uses level-triggered AnyIO cancellation;
@@ -2107,6 +1936,7 @@ def create_app(
                     logs=outcome.logs,
                     log_bytes=outcome.log_bytes,
                     logs_truncated=outcome.logs_truncated,
+                    service_calls=outcome.service_calls,
                 )
             return InvocationResponse(
                 request_id=request_id,
@@ -2135,6 +1965,7 @@ def create_app(
                 logs=outcome.logs,
                 log_bytes=outcome.log_bytes,
                 logs_truncated=outcome.logs_truncated,
+                service_calls=outcome.service_calls,
             )
         return InvocationResponse(
             request_id=request_id,

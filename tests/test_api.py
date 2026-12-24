@@ -7,6 +7,7 @@ import zipfile
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from oidc_provider import callback_url, login_admin
 from pydantic import SecretStr
 import httpx
 import pytest
@@ -31,8 +32,10 @@ async def test_cancelled_http_invocation_is_finalized(tmp_path):
             await asyncio.Event().wait()
 
     async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
-            assert (await client.post('/auth/login', json={"password": "test-admin-password"})).status_code == 200
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://testserver") as client:
+            start = await client.get("/auth/oidc/login")
+            callback = await asyncio.to_thread(callback_url, start)
+            assert (await client.get(callback)).headers["location"] == "/"
             service = (await client.post('/admin/services', json={"name": "cancel-service", "git_url": "https://example.invalid/cancel.git"})).json()
             published = await client.post(f"/admin/services/{service['id']}/revisions/import", json={"revision": "cancel-rev", "artifact_uri": artifact.as_uri(), "artifact_digest": digest})
             assert published.status_code == 201
@@ -45,14 +48,6 @@ async def test_cancelled_http_invocation_is_finalized(tmp_path):
                 await invocation
             records = (await client.get('/admin/invocations')).json()
             assert records[0]['status'] == 'CANCELLED'
-
-
-def login_admin(client: TestClient) -> None:
-    response = client.post(
-        "/auth/login",
-        json={"password": "test-admin-password"},
-    )
-    assert response.status_code == 200, response.text
 
 
 class FakeArtifactStore:
@@ -136,33 +131,8 @@ def test_control_plane_vertical_slice(tmp_path: Path) -> None:
         assert app.state.grpc_gateway.bound_port is not None
         assert client.get("/admin/services").status_code == 401
         login_admin(client)
-        wrong_password = client.post(
-            "/admin/password",
-            json={
-                "current_password": "wrong-password",
-                "new_password": "new-test-admin-password",
-            },
-        )
-        assert wrong_password.status_code == 400
-        changed_password = client.post(
-            "/admin/password",
-            json={
-                "current_password": "test-admin-password",
-                "new_password": "new-test-admin-password",
-            },
-        )
-        assert changed_password.status_code == 204
-        assert client.get("/admin/services").status_code == 401
-        assert client.post(
-            "/auth/login",
-            json={"password": "test-admin-password"},
-        ).status_code == 401
-        relogin = client.post(
-            "/auth/login",
-            json={"password": "new-test-admin-password"},
-        )
-        assert relogin.status_code == 200
-        assert relogin.json()["username"] == "admin"
+        assert client.post("/admin/password", json={}).status_code in (404, 405)
+        assert client.post("/auth/login", json={}).status_code in (404, 405)
         rejected_service = client.post(
             "/admin/services",
             json={
@@ -535,7 +505,10 @@ def test_webhook_token_lifecycle_and_provider_events(tmp_path: Path) -> None:
         def build(self, _git_url: str, _git_branch: str | None = None):
             raise RuntimeError("expected test failure")
 
-    with TestClient(app) as client:
+    with TestClient(
+        app, base_url="https://pyscripts.example.com", root_path="/control"
+    ) as client:
+        assert client.get("/control/admin/services").status_code == 401
         app.state.git_artifact_builder = FailingGitBuilder()
         login_admin(client)
         service = client.post(

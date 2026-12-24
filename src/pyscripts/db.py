@@ -140,6 +140,11 @@ def _create_and_upgrade_schema(connection: Connection) -> None:
             )
         )
 
+    if "service_calls" not in execution_columns:
+        column_type = "JSONB" if connection.dialect.name == "postgresql" else "JSON"
+        connection.exec_driver_sql(
+            f"ALTER TABLE invocation_executions ADD COLUMN service_calls {column_type}"
+        )
     if "log_bytes" not in execution_columns:
         connection.exec_driver_sql(
             "ALTER TABLE invocation_executions "

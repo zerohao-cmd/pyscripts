@@ -73,7 +73,10 @@ async def submit_order(customer: String, items: list[Item]) -> Int64:
 - 每个参数和返回值都必须有受支持的类型注解；
 - endpoint ID 默认是函数名，可用 `endpoint_id="..."` 覆盖；
 - `IOType.Rest` 和 `IOType.Grpc` 暴露公共接口；
-- `IOType.Inner` 只允许服务当前 Revision 内部调用，不出现在公共 API 文档；
+- `IOType.Inner` 供同一服务当前 Revision 使用。
+- `IOType.Service` 允许经过授权的其他服务调用。可以同时声明 Rest 或 Grpc 来公开该接口。
+- `time_out` 是 `@hook` 的可选关键字参数，支持 IO 和 Compute。使用 `pyscripts-hook>=0.2.2`，例如 `@hook(io_types=[IOType.Rest], time_out=2.5)`。单位秒，要求有限正数。省略或传 `None` 时使用 CodeConfig 的 `PYSCRIPTS_INVOCATION_TIMEOUT_SECONDS`（默认 300 秒）。
+- 接口超时随 Revision 发布，REST、gRPC 和平台内的 `remote_call` 共用声明。子调用的截止时间不能晚于父调用。普通 Python 直接调用不启动平台计时器。
 - `num_cpus`、`num_gpus` 仅适用于 Compute endpoint；
 - 同一 Revision 内的 endpoint ID 必须唯一。
 
@@ -144,7 +147,7 @@ calculate_total(items)       # 同步本地调用
 await submit_order(...)      # 异步本地调用
 ```
 
-`remote_call()`只能在 Hook IO endpoint 执行期间使用：
+同一服务内，只有正在执行的 IO Hook 可以使用 `remote_call()`。
 
 ```python
 result = await calculate_total.remote_call(items)
@@ -157,6 +160,28 @@ result = await calculate_total.remote_call(items)
 - Compute endpoint 不能使用 `remote_call()`；
 - 内部调用深度上限为 16；取消父调用会取消正在等待的 Compute ObjectRef；
 - 子任务 stdout/stderr 会合并到父调用的日志结果中。
+
+## 跨服务 remote_call
+
+[完整示例](./USER_GUIDE.md#跨服务调用)使用 `service("math-core").add` 引用目标端点。调用者必须是正在运行的 IO Hook。调用时使用 `await`，支持位置参数、关键字参数和目标函数的默认值。平台按目标 Hook 的参数签名与返回类型校验原生值，Bytes、日期和 Arrow 表直接按 Python 类型传递。本地测试需要通过 `use_remote_call_backend` 绑定实现了 `call_service(name, endpoint, args, kwargs)` 的适配器。
+
+Ray 调度器按服务 UUID 校验调用方与目标端点。每一跳单独授权，A 可以调用 B 并不赋予 A 调用 C 的权限。每次根请求内，第一次成功匹配下游参数时固定下游代码、运行环境和配置版本。同一服务的并发分支复用这一快照。停服、移除导出和撤权仍会阻止后续调用。删除服务后，同名新服务需要重新授权。
+
+跨服务最多 8 跳，同服务与跨服务合计最多 16 层。每个根请求最多发起 1024 次跨服务调用。子调用共享根请求的剩余时间，取消根请求会尝试取消进行中的子调用。平台不会自动重试。网络中断或超时无法证明下游没有执行，有副作用的操作应传入业务幂等键。
+
+在直接调用处捕获 `sc_hook.ServiceCallError`，读取 `.code` 处理错误。
+
+| 错误码 | 含义 |
+| --- | --- |
+| `PERMISSION_DENIED` | 无授权、目标未导出或服务不可用 |
+| `INVALID_ARGUMENT` / `INVALID_RESULT` | 参数或结果与目标契约不符 |
+| `VERSION_MISMATCH` | 当前接口无法在已固定的版本中调用 |
+| `CALL_CYCLE` / `DEPTH_EXCEEDED` / `CALL_LIMIT` | 调用链重复访问同一服务，或超出深度、次数限制 |
+| `OVERLOADED` | 目标资源池已满 |
+| `TIMEOUT` / `UNAVAILABLE` | 调用超时、路由快照过期或调度失败 |
+| `CHILD_FAILED` | 目标 Hook 抛出异常，调用方不会收到目标异常详情或日志 |
+
+管理端 `GET /admin/services/{service_id}/callers` 返回活动导出、候选调用方、已有授权、下游授权及版本。用 `PUT` 写入同一路径，传入 `{"expected_version":"上次读取的 version","grants":[{"caller_id":"调用方 UUID","endpoint_id":"add"}]}` 完整替换授权。空列表撤销全部，版本冲突返回 409。通过 `GET /admin/invocations/{invocation_id}/calls` 查询已回传的调用明细，按 `id` 与 `parent_id` 还原调用树。
 
 ## 服务级配置声明
 

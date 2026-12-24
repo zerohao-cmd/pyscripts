@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
-SDK_VERSION = "0.2.0"
-CAPABILITIES = frozenset({"hook", "remote_call", "config"})
+SDK_VERSION = "0.2.2"
+CAPABILITIES = frozenset({"hook", "remote_call", "config", "service_call", "endpoint_timeout"})
 CONFIG_PROTOCOL = 1
 MAX_FIELDS = 100
 MAX_NAME = 128

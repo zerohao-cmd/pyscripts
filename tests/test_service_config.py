@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from oidc_provider import login_admin
 from pydantic import SecretStr
 
 from pyscripts.api import create_app
@@ -100,9 +101,7 @@ def console(tmp_path):
         )
     )
     with TestClient(app) as client:
-        assert client.post(
-            "/auth/login", json={"password": "test-admin-password"}
-        ).is_success
+        login_admin(client)
         service = client.post(
             "/admin/services",
             json={
@@ -162,6 +161,7 @@ def test_activation_execution_and_rollback(console, tmp_path):
     assert result.status_code == 201, result.text
     v1 = get()
     assert v1["active_config_version"] == 1
+    assert client.get(url + "/config/versions").json()[0]["created_by"] == "alice"
     assert post(save(v1, count=0, suffix="")).status_code == 200
     assert post(save(form, count=1, suffix="")).status_code == 409
     token = client.post("/admin/api-tokens", json={"name": "app"}).json()["token"]

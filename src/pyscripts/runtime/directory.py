@@ -7,22 +7,21 @@ import logging
 import math
 import time
 import uuid
-from anyio import CancelScope
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import ray
 from ray.exceptions import ActorDiedError, RayError
 
-from pyscripts.config import Settings
-from pyscripts.ray_client import ensure_ray
-from pyscripts.repository import ResolvedEndpoint
 from pyscripts.runtime.actor import UnifiedActor
 from pyscripts.runtime.compute import ComputeTask, ComputeTaskResult
 from pyscripts.runtime.output import ExecutionOutcome
-from pyscripts.runtime.profiles import materialize_runtime_env
-from pyscripts.storage import ArtifactStore, create_artifact_store
+from pyscripts.runtime.target import ResolvedEndpoint, ServiceDispatch
+
+if TYPE_CHECKING:
+    from pyscripts.config import Settings
+    from pyscripts.storage import ArtifactStore
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +76,10 @@ class ProfilePoolScheduler:
         ):
             raise ValueError("warm actor timeout cannot be shorter than hot timeout")
         self.settings = settings
-        self.artifact_store = artifact_store or create_artifact_store(settings)
+        if artifact_store is None:
+            from pyscripts.storage import create_artifact_store
+            artifact_store = create_artifact_store(settings)
+        self.artifact_store = artifact_store
         self._actors: dict[tuple[str, int], Any] = {}
         self._profile_locks: dict[str, asyncio.Lock] = {}
         self._profiles: dict[str, PoolProfile] = {}
@@ -193,16 +195,20 @@ class ProfilePoolScheduler:
         target: ResolvedEndpoint,
         request_id: uuid.UUID,
         params: dict[str, Any],
+        *,
+        dispatch: ServiceDispatch | None = None,
+        internal_depth: int = 0,
     ) -> Any:
         if target.task_type == "compute":
             return await self._execute_compute(
                 target,
                 request_id,
                 params,
-                transport="http",
+                transport="internal" if internal_depth else "http",
+                internal_depth=internal_depth,
             )
         artifact_uri = self.artifact_store.distribution_uri(target.artifact_uri)
-        assignment = await self.reserve(target, request_id)
+        assignment = await self.reserve(target, request_id, bool(dispatch and dispatch.depth))
         execution_started = time.monotonic()
         reference = assignment.actor.execute.remote(
             assignment.lease_id,
@@ -212,13 +218,14 @@ class ProfilePoolScheduler:
                 "service": target.service_name,
                 "revision": target.revision,
                 "endpoint": target.endpoint_id,
-                "transport": "http",
-                "internal_call_depth": 0,
+                "transport": "internal" if dispatch and dispatch.depth else "http",
+                "internal_call_depth": dispatch.depth if dispatch else 0,
             },
             params,
             artifact_uri,
             target.artifact_digest,
             target.endpoint_manifest,
+            **({"dispatch": dispatch} if dispatch else {}),
             **(
                 {"config_snapshot": target.config_snapshot}
                 if target.config_snapshot
@@ -241,6 +248,8 @@ class ProfilePoolScheduler:
         target: ResolvedEndpoint,
         request_id: uuid.UUID,
         payload: bytes,
+        *,
+        dispatch: ServiceDispatch | None = None,
     ) -> ExecutionOutcome:
         if target.task_type == "compute":
             result = await self._execute_compute(
@@ -265,12 +274,13 @@ class ProfilePoolScheduler:
                 "revision": target.revision,
                 "endpoint": target.endpoint_id,
                 "transport": "grpc",
-                "internal_call_depth": 0,
+                "internal_call_depth": dispatch.depth if dispatch else 0,
             },
             payload,
             artifact_uri,
             target.artifact_digest,
             target.endpoint_manifest,
+            **({"dispatch": dispatch} if dispatch else {}),
             **(
                 {"config_snapshot": target.config_snapshot}
                 if target.config_snapshot
@@ -296,11 +306,10 @@ class ProfilePoolScheduler:
         try:
             # Do not kill a shared actor. Its per-lease task owns cascading
             # cancellation and release; bound cleanup for uncooperative code.
-            with CancelScope(shield=True):
-                await asyncio.wait_for(
-                    assignment.actor.cancel_execution.remote(assignment.lease_id),
-                    timeout=5.0,
-                )
+            await asyncio.shield(asyncio.wait_for(
+                assignment.actor.cancel_execution.remote(assignment.lease_id),
+                timeout=5.0,
+            ))
         except Exception:
             logger.exception("failed to cancel IO execution: lease=%s", assignment.lease_id)
 
@@ -308,6 +317,7 @@ class ProfilePoolScheduler:
         self,
         target: ResolvedEndpoint,
         request_id: uuid.UUID,
+        nested: bool = False,
     ) -> LeaseAssignment:
         if target.task_type != "io":
             raise ValueError("only IO endpoints can reserve an actor lease")
@@ -343,6 +353,10 @@ class ProfilePoolScheduler:
             # Add one replica in that case. On a Cold start, wait for the one
             # already being created instead of accidentally starting two.
             total = len(candidates) + len(creation_tasks)
+            # A waiting parent holds a lease. If every slot is occupied by
+            # parents, queueing children in the same full pool cannot progress.
+            if nested and not creation_tasks and total >= self.settings.actor_max_per_profile:
+                raise PoolOverloadedError("no free slot for a nested service call")
             if not creation_tasks and total < self.settings.actor_max_per_profile:
                 creation_tasks = await self._schedule_actor_count(
                     profile.key,
@@ -374,6 +388,7 @@ class ProfilePoolScheduler:
         payload: dict[str, Any] | bytes,
         *,
         transport: str,
+        internal_depth: int = 0,
     ) -> Any:
         profile = self._register_profile(target)
         await self._ensure_ray()
@@ -440,6 +455,7 @@ class ProfilePoolScheduler:
                     "revision": target.revision,
                     "endpoint": target.endpoint_id,
                     "transport": transport,
+                    "internal_call_depth": internal_depth,
                 },
                 payload=payload,
                 artifact_uri=artifact_uri,
@@ -491,12 +507,11 @@ class ProfilePoolScheduler:
         pip_index_url: str | None = None,
     ) -> PoolProfile:
         """Register immutable metadata so Cold pools are observable."""
-        runtime_env = materialize_runtime_env(
-            runtime_env,
-            pip_source,
-            self.settings,
-            pip_index_url,
-        )
+        if pip_source != "default":
+            from pyscripts.runtime.profiles import materialize_runtime_env
+            runtime_env = materialize_runtime_env(
+                runtime_env, pip_source, self.settings, pip_index_url
+            )
         profile = PoolProfile(
             key=environment_digest,
             profile_ref=profile_ref,
@@ -647,7 +662,7 @@ class ProfilePoolScheduler:
             f"pyscripts-runtime-{digest}-{replica}",
             *(
                 f"pyscripts-runtime-v{version}-{digest}-{replica}"
-                for version in range(2, 10)
+                for version in range(2, 11)
             ),
         )
 
@@ -840,7 +855,9 @@ class ProfilePoolScheduler:
                 continue
 
     async def _ensure_ray(self) -> None:
-        await ensure_ray(self.settings)
+        if not ray.is_initialized():
+            from pyscripts.ray_client import ensure_ray
+            await ensure_ray(self.settings)
 
     def _actor_count(self, runtime_profile: str) -> int:
         return sum(profile == runtime_profile for profile, _ in self._actors)
@@ -1094,6 +1111,6 @@ class ProfilePoolScheduler:
     @staticmethod
     def _actor_name(runtime_profile: str, replica: int) -> str:
         digest = hashlib.sha256(runtime_profile.encode("utf-8")).hexdigest()[:20]
-        # V10 carries invocation-scoped service config across IO and Compute.
+        # V12 applies Hook timeouts to same-service child calls.
         # Older actors may finish in-flight work before they are reclaimed.
-        return f"pyscripts-runtime-v10-{digest}-{replica}"
+        return f"pyscripts-runtime-v12-{digest}-{replica}"

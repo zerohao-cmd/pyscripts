@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import inspect
+import re
+import sys
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -15,6 +17,7 @@ class IOType(StrEnum):
     Rest = "rest"
     Grpc = "grpc"
     Inner = "inner"
+    Service = "service"
 
     def __repr__(self) -> str:
         return self.value
@@ -79,6 +82,52 @@ def use_remote_call_backend(backend: RemoteCallBackend) -> Iterator[None]:
         _REMOTE_CALL_BACKEND.reset(token)
 
 
+class ServiceCallError(RemoteCallError):
+    """A service call failed before or during execution."""
+
+    def __init__(self, code: str, message: str):
+        self.code = code
+        super().__init__(f"{code}: {message}")
+
+
+class ServiceEndpoint:
+    def __init__(self, name: str, endpoint: str):
+        self._name = name
+        self._endpoint = endpoint
+
+    async def remote_call(self, /, *args: Any, **kwargs: Any) -> Any:
+        if _CURRENT_TASK_TYPE.get() is not TaskType.IO:
+            raise RemoteCallContextError("service calls require an executing IO Hook")
+        dispatch = getattr(_REMOTE_CALL_BACKEND.get(), "call_service", None)
+        if not callable(dispatch):
+            raise RemoteCallContextError("service calls require a service routing backend")
+        return await dispatch(self._name, self._endpoint, args, kwargs)
+
+
+class ServiceProxy:
+    """Lazy proxy. No service discovery, credentials or network access at import."""
+
+    def __init__(self, name: str):
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{1,63}", name):
+            raise ValueError("invalid service name")
+        self._name = name
+
+    def __getitem__(self, endpoint: str) -> ServiceEndpoint:
+        if not isinstance(endpoint, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,127}", endpoint):
+            raise ValueError("invalid service endpoint ID")
+        return ServiceEndpoint(self._name, endpoint)
+
+    def __getattr__(self, endpoint: str) -> ServiceEndpoint:
+        if endpoint.startswith("_"):
+            raise AttributeError(endpoint)
+        return self[endpoint]
+
+
+def service(name: str) -> ServiceProxy:
+    """Reference a separately deployed service by name."""
+    return ServiceProxy(name)
+
+
 class RemoteFunc[**P, T]:
     """A decorated endpoint which retains the original local function.
 
@@ -95,12 +144,21 @@ class RemoteFunc[**P, T]:
         endpoint_id: str,
         num_cpus: float | None = None,
         num_gpus: float | None = None,
+        time_out: float | None = None,
     ):
         self.func = func
         self.io_types = tuple(io_types)
         self.endpoint_id = endpoint_id
         self.num_cpus = num_cpus
         self.num_gpus = num_gpus
+        if time_out is not None:
+            if (
+                type(time_out) not in (int, float)
+                or not 0 < time_out <= sys.float_info.max
+            ):
+                raise ValueError("time_out must be a finite positive number of seconds")
+            time_out = float(time_out)
+        self.time_out = time_out
         self.task_type = (
             TaskType.IO if inspect.iscoroutinefunction(func) else TaskType.COMPUTE
         )
@@ -244,6 +302,7 @@ def hook[**HookP, HookT](
     *,
     num_cpus: float | None = None,
     num_gpus: float | None = None,
+    time_out: float | None = None,
 ) -> Callable[
     [Callable[HookP, HookT]],
     RemoteFunc[HookP, HookT],
@@ -251,7 +310,8 @@ def hook[**HookP, HookT](
     """Decorate a function as a pyscripts endpoint.
 
     ``async def`` functions are IO endpoints. All other functions are Compute
-    endpoints.
+    endpoints. Set ``time_out`` in seconds to override the request timeout
+    for this endpoint. Omitting it inherits the configured default.
     """
 
     def inner(func: Callable[HookP, HookT]) -> RemoteFunc[HookP, HookT]:
@@ -272,6 +332,7 @@ def hook[**HookP, HookT](
             endpoint_id=true_endpoint_id,
             num_cpus=num_cpus,
             num_gpus=num_gpus,
+            time_out=time_out,
         )
         if remote.task_type is TaskType.IO and (
             num_cpus is not None or num_gpus is not None

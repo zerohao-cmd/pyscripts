@@ -10,9 +10,9 @@
 
 | 文件 | 配置内容 |
 | --- | --- |
-| `base/kustomization.yaml` | 应用资源引用、完整 `.env` 文件的 Secret 生成及网关镜像地址 |
-| `base/.env.example` | 统一 dotenv 模板，包含运行参数和凭据；复制为 `base/.env` 后填写 |
-| `base/control-plane.yaml` | 单实例 Gateway、`.env` 挂载、Ray 启动检查、资源限制和健康探针 |
+| `base/kustomization.yaml` | 应用资源引用及网关镜像地址 |
+| `../CODECONFIG.md` | 平台字段、默认值与原生及集群环境的配置示例 |
+| `base/control-plane.yaml` | 单实例 Gateway、CodeConfig Secret 引用、Ray 启动检查、资源限制和健康探针 |
 | `base/raycluster.yaml` | Ray Head/Worker、Autoscaler、token 认证和只读 RBAC |
 | `base/services.yaml` | REST/Web UI 与 gRPC Service |
 | `base/network-policy.yaml` | Ray 入站网络规则 |
@@ -20,11 +20,14 @@
 | `overlays/tls/ingress.yaml` | K3s/Traefik TLS 入口示例：两个域名共享 443 |
 | `overlays/tls/kustomization.yaml` | TLS 模式基础资源与 Ingress 引用 |
 
-应用配置统一使用 `.env`：原生进程读取启动目录的 `.env`，K8s 将同一格式的文件
-通过 Secret 只读挂载到 `/app/.env`，应用和 Ray 启动检查使用同一配置模型读取。
-支持原生 dotenv 的引号、注释和 JSON 数组写法。
-Ray token 仍由 KubeRay Secret 注入进程环境，无需写入 `.env`。
-TLS 模式需在 `.env` 设置 `PYSCRIPTS_ADMIN_COOKIE_SECURE=true`。
+部署前先按[配置指南](../README.md#codeconfig)在 CodeConfig 中填写并启用平台字段，在 `pyscripts`
+命名空间创建 `pyscripts-codeconfig` Secret，提供 `CONFIG_BASE_URL` 和 `CONFIG_TOKEN`。
+网关与 Ray 启动检查容器从 Secret 注入这两个环境变量，启动时各读取一次远程配置。
+修改远程值或更新 Secret 后需重启网关。Ray 认证 Token 继续由 KubeRay 单独注入。
+
+管理端只支持 [Authentik 登录](../README.md#authentik-登录)。填写 `PYSCRIPTS_PUBLIC_BASE_URL`、
+`PYSCRIPTS_OIDC_*` 和 `PYSCRIPTS_ADMIN_SESSION_SECRET` 后，在 Authentik 登记精确的回调地址。
+内网 HTTP 入口保留 `PYSCRIPTS_ADMIN_COOKIE_SECURE=false`，HTTPS 入口自动启用 Secure。
 
 网关镜像为 `192.168.0.11:15000/pyscripts/gateway:0.1.1`。
 修改镜像地址、资源预算、Worker 上限、外部依赖和入口域名后再应用。

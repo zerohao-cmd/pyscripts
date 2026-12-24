@@ -16,6 +16,8 @@ from pyscripts.interface_metadata import (
     parse_artifact_interface,
     parse_interface_document,
 )
+from pyscripts.runtime.loader import EndpointDefinition
+from pyscripts.schemas import EndpointSpec
 
 
 def project_document(**pyscript) -> dict:
@@ -71,7 +73,7 @@ class Item(TypedDict):
     sku: String
     quantity: Int64
 
-@hook(io_types=[IOType.Inner], num_cpus=2)
+@hook(io_types=[IOType.Inner], num_cpus=2, time_out=1.5)
 def total(items: list[Item]) -> Int64:
     return sum(item["quantity"] for item in items)
 
@@ -91,6 +93,8 @@ def normalize(table: ArrowTable, day: Date, created_at: Datetime) -> ArrowTable:
     assert endpoints["total"].task_type == "compute"
     assert endpoints["total"].io_type == ["inner"]
     assert endpoints["total"].num_cpus == 2
+    assert endpoints["total"].time_out == 1.5
+    assert endpoints["submit"].time_out is None
     assert endpoints["submit"].task_type == "io"
     assert endpoints["submit"].io_type == ["rest", "grpc"]
     assert endpoints["submit"].entrypoint == "service:submit"
@@ -105,6 +109,20 @@ def normalize(table: ArrowTable, day: Date, created_at: Datetime) -> ArrowTable:
         "type": "Datetime"
     }
     assert endpoints["normalize"].response_schema == {"type": "ArrowTable"}
+
+
+@pytest.mark.parametrize("timeout", [None, 0.25])
+@pytest.mark.parametrize("name", ["value", "time_out"])
+def test_timeout_metadata_keeps_business_parameters_intact(timeout, name):
+    spec = EndpointSpec(
+        id="work", entrypoint="service:work", task_type="io", time_out=timeout,
+        parameters={name: {"type": "Int64"}},
+    )
+    manifest = spec.to_manifest()
+    assert EndpointSpec.from_manifest(manifest) == spec
+    runtime = EndpointDefinition.from_manifest(manifest)
+    assert runtime.time_out == timeout
+    assert runtime.parameters == spec.parameters
 
 
 def test_rejects_v1_endpoint_tables() -> None:

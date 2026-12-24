@@ -97,7 +97,7 @@ with use_test_config(ServiceConfig, order_prefix="QA-", order_width=4):
 | 整数 | ±9007199254740991，严格区分布尔、浮点和字符串 |
 | 完整值对象 | 64 KiB。按键排序，紧凑 JSON，非 ASCII 字符以 UTF-8 编码，键名和转义一并计入 |
 
-当前平台随 Ray Job 分发 `pyscripts-hook 0.2.0`，配置协议为 1。声明依赖时推荐 `pyscripts-hook>=0.2,<0.3`。发布探测读取实际导入 SDK 的版本与能力集，检查 `hook`、`remote_call` 和配置所需的 `config`。运行环境兼容性校验也核验生效的 SDK 版本约束。若业务项目固定了不兼容的旧版本，需要先调整依赖。带配置的 Manifest 记录 `config_protocol`，缺失或不兼容时禁止激活和路由。
+当前平台随 Ray Job 分发 `pyscripts-hook 0.2.1`，配置协议为 1。声明依赖时推荐 `pyscripts-hook>=0.2,<0.3`。发布探测读取实际导入 SDK 的版本与能力集，检查 `hook`、`remote_call` 和配置所需的 `config`。运行环境兼容性校验也核验生效的 SDK 版本约束。若业务项目固定了不兼容的旧版本，需要先调整依赖。带配置的 Manifest 记录 `config_protocol`，缺失或不兼容时禁止激活和路由。
 
 ## 3. 平台发现与代码发布
 
@@ -295,7 +295,8 @@ flowchart TD
 | 同步 REST | 解析活动 Endpoint 后，在创建调用的事务中固定 | [api.py](src/pyscripts/api.py) 和 `begin_invocation()` |
 | 同步 gRPC | 保留已匹配路由的 Revision，在调用登记时绑定兼容的配置 | [grpc_gateway/server.py](src/pyscripts/grpc_gateway/server.py) 与 [registry.py](src/pyscripts/grpc_gateway/registry.py) |
 | 异步 REST 和 gRPC | 首次成功注册时，与 `ACCEPTED` 一起提交 | [任务计划第 3.4 节](TASK_API_PLAN.md#34-执行快照的配置绑定) 中的共享登记流程 |
-| 内部 `remote_call()` | 继承父调用 | [runtime/actor.py](src/pyscripts/runtime/actor.py) 的 `ActorRemoteCallBackend` |
+| 同服务 `remote_call()` | 继承父调用 | [runtime/actor.py](src/pyscripts/runtime/actor.py) 的 `ActorRemoteCallBackend` |
+| 跨服务 `service(...).endpoint.remote_call()` | 首次调用固定目标服务自己的代码、环境与配置，按根请求复用 | [runtime/router.py](src/pyscripts/runtime/router.py) 的 `ServiceRouter` |
 
 平台统一解析并核验 `service_id`、`revision_id`、`runtime_profile_version_id`、`config_version_id`、环境与 Artifact 摘要。配置版本必须属于本服务并满足已选 Revision 的字段定义。无配置时明确绑定空上下文。发现活动配置无效时禁止新的执行，返回 `CONFIG_NOT_READY`，REST 使用 409，gRPC 使用 FAILED_PRECONDITION。
 
@@ -394,13 +395,13 @@ Config 功能已接入现有同步调用路径。后续异步任务开发直接�
 
 ### 8.2 上线与回退
 
-**部署变化**。无需新增 Pod、端口、Redis 或每个服务的环境变量。网关镜像包含新版 Web、控制面和 Ray Job 分发的 Python 模块。业务生产值进入数据库，平台连接参数仍来自 `.env`。备份范围增加两张历史表，备份和管理接口按生产数据保护。开发环境更新本地 SDK，生产环境无需向每个 Runtime Label 单独安装 SDK。
+**部署变化**。无需新增 Pod、端口、Redis 或每个服务的环境变量。网关镜像包含新版 Web、控制面和 Ray Job 分发的 Python 模块。业务生产值进入数据库，平台连接参数由 CodeConfig 提供。备份范围增加两张历史表，备份和管理接口按生产数据保护。开发环境更新本地 SDK，生产环境无需向每个 Runtime Label 单独安装 SDK。
 
-**升级窗口**。当前网关为单副本 Recreate，升级会有短时不可用。现有 90 秒终止宽限期短于默认 300 秒调用上限，升级前应停止新流量并等待在途请求完成，或按实际最长调用调整宽限期。单次配置保存无需重复部署。Actor 命名协议从 V9 升至 V10，旧 Actor 排空期间可能暂时同时占用资源，新 Actor 首次加载代码会有冷启动。
+**升级窗口**。当前网关为单副本 Recreate，升级会有短时不可用。现有 90 秒终止宽限期短于默认 300 秒调用上限，升级前应停止新流量并等待在途请求完成，或按实际最长调用调整宽限期。单次配置保存无需重复部署。Actor 命名协议已升至 V11，旧 Actor 排空期间可能暂时同时占用资源，新 Actor 首次加载代码会有冷启动。
 
 **执行顺序**
 
 1. 备份数据库，用新版本运行 `pyscripts-db --init`，先完成增量迁移再切换网关。验证完成前暂缓发布使用 Config 的业务代码。校验现有服务、无配置调用记录、同步 REST、gRPC 和原始客户端行为。
-2. 更新 SDK、探测任务和执行器。核对 [Ray job 分发](src/pyscripts/ray_client.py) 的 `sc_hook` 与开发 SDK 一致。内部执行参数已启用 V10 Actor 协议，更新 [旧 Actor 识别与排空](src/pyscripts/runtime/directory.py)，避免复用不理解新参数的常驻 Actor。能力未就绪时阻止带 Config 的版本激活。
+2. 更新 SDK、探测任务和执行器。核对 [Ray job 分发](src/pyscripts/ray_client.py) 的 `sc_hook` 与开发 SDK 一致。内部执行参数已启用 V11 Actor 协议，更新 [旧 Actor 识别与排空](src/pyscripts/runtime/directory.py)，避免复用不理解新参数的常驻 Actor。能力未就绪时阻止带 Config 的版本激活。
 3. 构建并替换包含管理 API 和 Web 的网关镜像，先在示例服务演练热更新与回滚。统计等待配置的版本数、配置冲突、绑定失败及快照缺失，日志只记录版本和操作标识。验证修改生产值无需重建代码或重启 Actor 后再逐步开放。
 4. 业务配置出错时优先回滚到兼容的历史值。平台回退时先冻结配置写入和带 Config 的新发布，保留旧快照读取能力并排空相关任务。存在依赖 Config 的活动服务或未完成任务时，不能直接切回不支持注入的执行器。保留增量数据结构和配置历史。

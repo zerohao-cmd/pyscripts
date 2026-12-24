@@ -16,7 +16,7 @@ PostgreSQL 与 S3 使用已有服务。本指南从空的 `pyscripts` namespace 
 
 - 可用 Kubernetes/K3s，管理主机安装 kubectl 与 Helm。
 - 已有 PostgreSQL 数据库 `pyscripts`，应用账号可建表及读写；已有私有 S3 Bucket `pyscripts`。
-- 节点能拉取网关与 Ray 镜像；网关能访问数据库、S3、HTTP/HTTPS Git，Worker 能访问 S3 和 PyPI。
+- 节点能拉取网关与 Ray 镜像。网关能访问 CodeConfig、数据库、S3 和 HTTP/HTTPS Git，Worker 能访问 S3 和 PyPI。
 - 首次启动建议至少给本系统预留 8 CPU、19Gi 内存，以及 Worker 运行环境缓存所需磁盘。
   其他 Pod、Kubernetes 和操作系统的开销另外预留。
 
@@ -134,37 +134,64 @@ podman push --tls-verify=false 192.168.0.11:15000/pyscripts/kuberay-operator:v1.
 `--set image.repository=192.168.0.11:15000/pyscripts/kuberay-operator --set image.tag=v1.7.0`。
 以上两种辅助镜像尚未搬运；当前仓库已完成上传的是网关镜像。
 
-## 3. 填写统一 .env 配置并安装 KubeRay
+## 3. 配置 CodeConfig 并安装 KubeRay
+
+### CodeConfig
+
+网关、`pyscripts-db` 和 Ray 启动检查只通过 CodeConfig 获取平台配置。所有进程都必须收到以下两个环境变量。
+
+| 环境变量 | 内容 |
+| --- | --- |
+| `CONFIG_BASE_URL` | CodeConfig 根地址，例如 `https://local-codeconfig.shrx.shop`。不附加路径、查询参数或账号密码 |
+| `CONFIG_TOKEN` | 目标配置的应用 Token，以 `cfg_` 开头。AI Token 只用于维护模板 |
+
+1. 在 [CodeConfig](https://local-codeconfig.shrx.shop) 的「应用配置」中，由所有者或管理员按[字段参考](CODECONFIG.md)填写值或选择公共字段，勾选「启用」并保存。新建字段默认未启用。
+2. 键名区分大小写。值按字符串保存，布尔量用 `true` 或 `false`，列表用 JSON 数组文本。可选字段留在未启用状态时使用代码默认值，空字符串会作为实际值传入。
+3. 从「Token 与调用示例」获取应用 Token，按下方步骤注入进程。启动配置不再读取 `.env` 文件和本地 `PYSCRIPTS_*` 环境变量，旧的 `pyscripts-config-*` 文件挂载已移除。
+
+| 配置范围 | 启用要求 |
+| --- | --- |
+| 数据库 | 启用 `PYSCRIPTS_DATABASE_URL` 或 `PYSCRIPTS_DATABASE_PASSWORD` 二者之一。完整地址优先。分项方式还需核对主机、端口、库名和账号 |
+| 管理登录 | 启用 `PYSCRIPTS_PUBLIC_BASE_URL`、`PYSCRIPTS_OIDC_ISSUER`、`PYSCRIPTS_OIDC_CLIENT_ID`、`PYSCRIPTS_OIDC_CLIENT_SECRET` 和 `PYSCRIPTS_ADMIN_SESSION_SECRET`。用 `openssl rand -hex 32` 单独生成会话密钥并保持稳定 |
+| Ray 与存储 | 在 K8s 启用集群实际的 `PYSCRIPTS_RAY_ADDRESS`，核对节点标签、Worker Pool 和缓存目录。远程 Worker 需要可达的对象存储，启用 S3 时配置 Bucket、API 端点和凭据 |
+
+业务脚本的 `@config`、版本和执行快照仍由平台管理。KubeRay 单独提供 `RAY_AUTH_MODE` 和 `RAY_AUTH_TOKEN`。镜像与 Service 端口由部署清单管理。
+
+### 注入环境变量
+
+原生进程可以由密钥管理系统注入上述两项。手工启动时在 Bash 中执行以下命令，按提示输入应用 Token。
+请关闭命令跟踪，避免把凭据写入终端历史和日志。
 
 ```bash
-cp -n deploy/k8s/base/.env.example deploy/k8s/base/.env
-chmod 600 deploy/k8s/base/.env
-openssl rand -hex 32
+set +x
+export CONFIG_BASE_URL=https://local-codeconfig.shrx.shop
+read -rs -p 'CodeConfig application token > ' CONFIG_TOKEN
+printf '\n'
+export CONFIG_TOKEN
 ```
 
-将最后一条生成的随机值写入 `PYSCRIPTS_ADMIN_SESSION_SECRET`，保持它稳定。
-编辑 `deploy/k8s/base/.env`，填写运行参数并替换数据库、S3、初始管理员密码等所有占位值。
-这是与原生运行相同的 **dotenv 文件**：Kustomize 按文件保存到 Secret，
-在应用和启动检查容器中只读挂载为 `/app/.env`，由应用的同一配置模型读取。
-密码引号、注释及 JSON 数组写法保持一致，例如：
+Kubernetes 使用 `pyscripts` 命名空间下的 `pyscripts-codeconfig` Secret。网关与
+`wait-for-ray` 通过 `secretKeyRef` 分别获取两项环境变量。若由外部密钥管理系统维护该 Secret，
+直接配置对应的两个键即可。手工部署时，在已设置以上变量的终端执行以下命令。
 
-```dotenv
-PYSCRIPTS_DATABASE_PASSWORD='password with spaces # and $characters'
-PYSCRIPTS_PRIVATE_PIP_EXTRA_INDEX_URLS='["https://packages.example.com/simple"]'
+```bash
+kubectl create namespace pyscripts --dry-run=client -o yaml | kubectl apply -f -
+printf 'CONFIG_BASE_URL=%s\nCONFIG_TOKEN=%s\n' "${CONFIG_BASE_URL:?}" "${CONFIG_TOKEN:?}" |
+  kubectl -n pyscripts create secret generic pyscripts-codeconfig \
+    --from-env-file=/dev/stdin --dry-run=client -o yaml |
+  kubectl apply --server-side -f -
+unset CONFIG_TOKEN
 ```
 
-原生从启动目录的 `.env` 读取，K8s 从容器工作目录 `/app/.env` 读取。
-环境变量优先于文件值；Ray 认证模式和自动生成的 token 由部署配置注入环境，
-无需在应用 `.env` 维护。不要 `source` 或提交此文件，也不要分享渲染后的 Secret 内容。
-两种模板使用相同配置键，Ray 地址、节点标签策略及容器缓存/UI 路径按运行环境填写。
-网关 Pod 设置 `spec.template.spec.enableServiceLinks: false`，使用 DNS 发现 Service。
-否则 Kubernetes 为 `pyscripts-grpc` Service 自动注入的
-`PYSCRIPTS_GRPC_PORT=tcp://...:50051` 会覆盖 `.env` 中的整数端口，导致
-启动检查和主容器的配置校验失败。此设置同时适用于 initContainer 与主容器。
+配置服务必须能从网关及启动检查容器访问。启动时向根地址下的 `/api/v1/config` 发起 HTTPS 请求。
+仅本机回环地址允许 HTTP 测试。使用内部 CA 时可通过进程环境变量 `SSL_CERT_FILE` 指定受信任的证书包。
+数据库和 S3 地址也需从 Pod 可达，预签名下载地址须同时对网关与 Ray Worker 可用。
 
-只使用分项数据库配置时不要额外设置 `PYSCRIPTS_DATABASE_URL`，它会覆盖分项。
-数据库和 S3 地址必须从 Pod 可访问，不能填管理主机的 `localhost`。
-S3 使用 API 端口，不是管理页面端口；下载 URL 中的地址必须同时被网关与 Worker 访问。
+**生效时机**　每个进程启动时读取一次配置。缺少任一启动变量、令牌无效、连接失败、
+没有启用受支持的字段或类型校验失败时，进程停止启动。修改远程配置或轮换 Token 后，
+按[更新步骤](#7-更新和排障)重启网关。重启前已有进程继续使用原快照。
+
+### 安装 KubeRay
 
 安装 Operator；已有 1.7.0 时跳过：
 
@@ -177,6 +204,56 @@ helm upgrade --install kuberay-operator kuberay/kuberay-operator \
   --wait --timeout 10m
 kubectl wait --for=condition=Established crd/rayclusters.ray.io --timeout=120s
 ```
+
+### Authentik 登录
+
+Web 管理端只接受 Authentik OIDC 登录。以下示例使用内网 HTTP 管理地址
+`http://192.168.0.10:30080`。请替换成浏览器能直接打开的固定地址，Web 和 REST 共用此入口。
+业务 REST 和明文 gRPC 继续使用平台 API Token。
+
+1. 在 Authentik 中创建 `pyscripts-admin` 组，添加获准管理平台的用户。该组成员拥有全部管理权限。
+2. 创建应用，Slug 使用 `pyscripts`，绑定 [OAuth2/OpenID Provider](https://docs.goauthentik.io/add-secure-apps/providers/oauth2/)。
+   选择 Confidential 客户端、授权码流程和 RSA 签名证书（RS256）。将应用访问策略限制到管理员组。
+3. 在 Redirect URIs 选择 Strict，精确填写 `http://192.168.0.10:30080/auth/oidc/callback`。
+   协议、主机、端口和路径必须匹配，不使用通配符或末尾斜杠。原生默认地址对应
+   `http://127.0.0.1:8000/auth/oidc/callback`。
+4. 使用按应用区分的 Issuer，启用 **Include claims in id_token**，选择 `openid`、`profile` 和 `email`
+   [作用域映射](https://docs.goauthentik.io/add-secure-apps/providers/property-mappings/)。
+   确认 ID Token 的 `groups` 是包含组名的数组。组名区分大小写。缺少该声明时拒绝登录。
+5. 将以下字段填入 CodeConfig 并启用。同时填写前面生成的 `PYSCRIPTS_ADMIN_SESSION_SECRET`。
+   Issuer 应与发现文档中的 `issuer` 完全一致，包括末尾的 `/`。
+
+```text
+PYSCRIPTS_PUBLIC_BASE_URL=http://192.168.0.10:30080
+PYSCRIPTS_OIDC_ISSUER=https://auth.example.com/application/o/pyscripts/
+PYSCRIPTS_OIDC_CLIENT_ID=填写提供方的客户端ID
+PYSCRIPTS_OIDC_CLIENT_SECRET=填写提供方的客户端密钥
+PYSCRIPTS_OIDC_ADMIN_GROUP=pyscripts-admin
+PYSCRIPTS_ADMIN_SESSION_TTL_SECONDS=28800
+PYSCRIPTS_ADMIN_COOKIE_SECURE=false
+```
+
+浏览器和网关都需要通过 HTTPS 访问 Authentik。发现文档、授权、Token 和 JWKS 端点应与 Issuer 同源。
+若使用内部 CA，请使浏览器和网关信任签发证书的 CA。网关可通过进程环境变量 `SSL_CERT_FILE`
+指向挂载的 CA 证书包。
+
+**明文风险**　HTTP 回调不满足 [RFC 9700 §2.6](https://www.rfc-editor.org/rfc/rfc9700.html#section-2.6)
+对 Web 客户端的要求。即使使用 PKCE，网络中的攻击者仍可篡改登录页面或窃取会话 Cookie。
+仅在受控内网或加密隧道中开放该入口，限制能访问网关的来源，代理访问日志也应省略回调查询参数。
+如果 Authentik 实例策略禁止 HTTP 回调，管理端将无法通过该地址登录。
+
+**升级与验收**
+
+- 删除部署配置中的旧 `PYSCRIPTS_ADMIN_PASSWORD`。启动时自动建表，关闭自动建表时先运行
+  `pyscripts-db --init`。新增 `admin_users` 和 `admin_sessions`。历史 `admin_credentials`
+  表保留且不再读取。旧密码与旧 Cookie 均失效。
+- `GET /auth/providers` 的 `oidc: true` 表示本地配置已就绪。缺少必填项时，管理接口返回 503，
+  健康检查和业务接口仍可用。还需用管理员和非管理员分别验证登录和拒绝访问。
+- 登录过程中用于校验回调的状态只在当前网关进程保留 5 分钟。保持单实例、单进程，
+  中途重启或超时需重新登录。已完成的登录使用数据库会话。平台以 Issuer 和 `sub` 识别账号。
+- 登录时检查管理员组。移出组或在 Authentik 退出后，已签发的平台会话可保持至到期，默认 8 小时。
+  控制台「退出」会立即撤销当前平台会话。紧急情况下可更换 `PYSCRIPTS_ADMIN_SESSION_SECRET`
+  并重启网关使所有平台会话失效。
 
 ## 4. 手动启动服务
 
@@ -216,7 +293,7 @@ KubeRay 创建 token Secret `pyscripts-ray`，网关和启动检查通过 `secre
 K3s 默认 Traefik 可以让两个域名共用外部 `443`。
 编辑 `deploy/k8s/overlays/tls/ingress.yaml` 的两个真实域名和相应 `tls.hosts`，
 将 DNS 指向入口地址，并准备覆盖两个域名的证书。
-在 `deploy/k8s/base/.env` 设置 `PYSCRIPTS_PUBLIC_BASE_URL=https://实际Web域名`
+在 CodeConfig 设置 `PYSCRIPTS_PUBLIC_BASE_URL=https://实际Web域名`
 及 `PYSCRIPTS_ADMIN_COOKIE_SECURE=true`。
 
 ```bash
@@ -229,7 +306,7 @@ kubectl -n pyscripts rollout status deployment/pyscripts --timeout=900s
 
 此模式两个应用 Service 都为 ClusterIP，仅通过 TLS Ingress 对外；
 Web UI/REST 使用 Web 域名，gRPC 使用 gRPC 域名，均为 `443`。
-gRPC Service 配置 `h2c` 上游，代理负责 TLS 终止；管理员 Cookie 的 Secure 属性由 `.env` 配置。
+gRPC Service 配置 `h2c` 上游，代理负责 TLS 终止；HTTPS 管理入口自动为会话 Cookie 启用 Secure。
 其他入口控制器需按其文档配置 gRPC 上游协议，不直接套用 Traefik 注解。
 上游协议说明见 [Traefik Kubernetes Ingress 文档](https://doc.traefik.io/traefik/routing/providers/kubernetes-ingress/)。
 
@@ -320,7 +397,7 @@ KubeRay 会同步到 Ray 节点和 Pod，不要只添加 Pod metadata 标签。
 调整内存时一并核对对象存储、任务调度内存和 `/dev/shm` 预算。
 需要指定物理节点时，可给节点打标签，并在该 Group 的 `template.spec.nodeSelector` 配置匹配值。
 
-保留 `.env` 中 `PYSCRIPTS_RAY_USE_LABEL_SELECTOR=true`，按选定入口重新手动
+保留平台配置中的 `PYSCRIPTS_RAY_USE_LABEL_SELECTOR=true`，按选定入口重新手动
 `kubectl apply -k deploy/k8s/overlays/lan`（TLS 模式使用相应目录）。
 刷新 Web UI，在创建运行环境版本时将 Worker 类型选择为 `analytics`；
 API 请求则显式传入 `worker_pool: analytics`。
@@ -329,7 +406,7 @@ API 请求则显式传入 `worker_pool: analytics`。
 当前 K8s 模式从 RayCluster 声明发现 Worker 类型，因此初始 0 个 Pod 时仍可选择；
 运行环境验证和任务需求会由 Autoscaler v2 触发扩容，节点须有足够资源。
 新增类型并保留 default 时不用改 `PYSCRIPTS_DEFAULT_WORKER_POOL`。
-若移除 default、只使用新类型，将 `.env` 的 `PYSCRIPTS_DEFAULT_WORKER_POOL`
+若移除 default、只使用新类型，将平台配置的 `PYSCRIPTS_DEFAULT_WORKER_POOL`
 改为 `analytics`，并让该类型的 `replicas`/`minReplicas` 至少为 1，
 使网关启动检查能找到可用 Worker；API 请求也需显式指定新类型。
 
@@ -343,8 +420,8 @@ kubectl -n pyscripts exec deployment/pyscripts -- pyscripts-db
 kubectl -n pyscripts logs deployment/pyscripts -c wait-for-ray
 ```
 
-Web UI 使用固定账号 `admin` 与配置的初始密码登录；初始密码只创建一次，
-后续在 Web UI 修改。创建运行环境（Python 3.12、default Pool），验证后创建服务，
+Web UI 点击「使用 Authentik 登录」，完成验证后核对左下角的用户名。
+创建运行环境（Python 3.12、default Pool），验证后创建服务，
 填写 HTTP/HTTPS Git 地址、跟踪分支并发布。
 脚本按 [Hook 接入规范](../pyproject_interface.md) 声明接口和 runtime。
 
@@ -363,12 +440,27 @@ gRPC 从服务详情下载 Proto、生成对应语言的 Stub，附加
 `metadata=(("authorization", "Bearer pst_..."),)`；TLS 客户端连接 gRPC 域名的 443。
 在调用记录检查返回、执行状态和日志。**探针成功不等于完整 Ray/S3 链路通过。**
 
+### 启用跨服务调用
+
+升级前执行 `pyscripts-db --init`，为已有数据库增加 `service_call_grants` 和 `invocation_executions.service_calls`。等待在途请求完成后，用包含管理端与 SDK 0.2.2 的新网关镜像重启单副本网关。网关通过 Ray Job 上传运行时代码。V12 IO Actor 会在首次使用时创建并执行接口级超时。若脚本依赖精确固定了较旧的 SDK，重新发布前请更新版本约束。
+
+无需新增端口或独立服务。每个网关 Ray Job 按需创建一个调度 Actor，统一管理入口和跨服务调用的 IO 租约与 Compute 队列。网关在发布、配置变更、停启和授权更新后推送路由，默认每 5 秒刷新，最长刷新间隔为 10 秒。连续 30 秒未成功更新时，调度器拒绝新的跨服务调用。管理端保存授权若提示路由更新待确认，请检查 Ray 连接和网关日志。使用对象存储时，预签名链接有效期应覆盖最长调用时间以及路由刷新间隔。
+
+同一环境中的父子 IO 调用会分别占用并发槽位，请预留子调用容量。部署面向可信的脚本和 Ray 集群。端点授权约束正常 SDK 调用，无法隔离任意 Python 代码或直接访问 Ray 的用户。网关或调度 Actor 故障可能使在途调用缺少最终明细，不会自动重放业务请求。升级后按 [跨服务示例](../USER_GUIDE.md#跨服务调用) 验证授权、撤权与子调用日志。
+
 ## 7. 更新和排障
 
-修改 `deploy/k8s/base/.env` 或镜像 tag 后重新对相同目录执行 `kubectl apply -k`。
-Kustomize 为保存完整 `.env` 的 Secret 生成带内容 hash 的名字，
-Pod 的 Secret 卷引用变化会触发 Deployment 更新；挂载文件由新 Pod 重新读取。
-旧的 hash Secret 不会自动删除；确认没有旧 Pod 引用后再清理，别删除 `pyscripts-ray`。
+镜像或部署清单变更后重新执行 `kubectl apply -k`。更新 CodeConfig 的远程字段后，重启网关以读取新快照。
+修改配置中心地址或轮换应用 Token 时，先更新 `pyscripts-codeconfig` Secret，再执行相同的重启命令。
+
+```bash
+kubectl -n pyscripts rollout restart deployment/pyscripts
+kubectl -n pyscripts rollout status deployment/pyscripts --timeout=900s
+```
+
+从旧版本升级时，先启用全部需要的远程字段，创建新 Secret，使用新版网关镜像并应用清单。
+验证新 Pod 就绪且不再有旧 Pod 引用后，再清理旧的 `pyscripts-config-*` Secret。保留 `pyscripts-ray`。
+
 从旧配置迁移后，旧的 `pyscripts-runtime-*` ConfigMap 已不再使用，可确认无引用后清理。
 不要切换 profile 时同时保留另一套入口；从 LAN 改 TLS 时同名 Service 会恢复 ClusterIP。
 
@@ -382,8 +474,9 @@ kubectl -n pyscripts get events --sort-by=.metadata.creationTimestamp
 
 | 现象 | 检查 |
 | --- | --- |
+| CodeConfig 读取失败 | 核对应用 Token 所属配置、启用状态、DNS 和 CA。确认网关及启动检查容器都能访问配置服务 |
 | ImagePullBackOff | 镜像/tag、仓库认证、节点下载网络 |
-| Init 日志出现 grpc_port int_parsing，值为 tcp://... | 网关 Pod 模板须设置 enableServiceLinks: false，避免 Service 环境变量覆盖 .env |
+| CreateContainerConfigError | 确认同命名空间存在 `pyscripts-codeconfig`，包含 `CONFIG_BASE_URL` 和 `CONFIG_TOKEN` 两个键 |
 | Init 卡住 | Ray Head/Worker Ready、认证 Secret、Ray 版本、资源不足 |
 | 网关启动或 readiness 失败 | PostgreSQL 地址、账号权限、数据库已存在 |
 | Ray Worker Pending | 节点可分配资源、Head 所在节点剩余预算、扩容上限 |
@@ -411,8 +504,9 @@ bun run --cwd ui build
 HTTP、Web UI、管理员登录和 gRPC 监听验收。另有 token 认证的原生 Ray 服务测试，
 确认缺少/错误 token 被拒绝，正确 token 与自动认证请求通过；不使用容器运行测试。
 
-手工启动时复制项目根 `.env.example` 为 `.env`，配置测试数据库和 S3，
-保持 `PYSCRIPTS_RAY_ADDRESS=local`、`PYSCRIPTS_RAY_USE_LABEL_SELECTOR=false`：
+自动化测试自带模拟配置服务，无需真实 Token。手工调试时在开发环境的 CodeConfig 中配置测试数据库和 S3，
+启用 `PYSCRIPTS_RAY_ADDRESS=local`、`PYSCRIPTS_RAY_USE_LABEL_SELECTOR=false`。
+按[注入环境变量](#注入环境变量)设置好两项启动变量，再执行以下命令。
 
 ```bash
 uv run pyscripts-db --init
@@ -440,7 +534,7 @@ uv run uvicorn pyscripts.api:app --host 127.0.0.1 --port 8000 --workers 1
 本轮按要求没有部署到真实集群；上线时仍需配置节点仓库证书及拉取凭据、
 实际 PostgreSQL/S3 凭据，并按第 6 节完成业务验收。
 
-## 统一 .env 配置验证（2026-10-14）
+## 历史版本验证（2026-10-14，原配置方式已停用）
 
 - 原生与 K8s 模板包含同一组 67 个配置键，仅环境相关默认值不同。
 - 后端原生测试 138 项通过。
@@ -450,5 +544,4 @@ uv run uvicorn pyscripts.api:app --host 127.0.0.1 --port 8000 --workers 1
 - 新镜像 `192.168.0.11:15000/pyscripts/gateway:0.1.1` 已构建、推送并按摘要拉取确认：
   `sha256:d6fe7ca2d982539150f5d48dab9b0f49f320365f54f1885ca20dce21d1acf272`。
 
-新镜像移除了会覆盖 `.env` 的 UI/缓存路径环境变量。K8s 配置已使用 0.1.1，
-按前述手动步骤填写 `.env` 并应用 YAML；本轮未部署到真实集群。
+以上记录对应历史镜像 0.1.1。当前版本按第 3 节配置 CodeConfig。

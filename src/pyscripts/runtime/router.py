@@ -1,0 +1,410 @@
+"""Cluster-local execution and service discovery. No DB, S3 or gateway client."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+import ray
+
+from pyscripts.contracts.validation import ContractValidationError, validate_native
+from pyscripts.runtime.directory import PoolOverloadedError, ProfilePoolScheduler
+from pyscripts.runtime.loader import EndpointDefinition
+from pyscripts.runtime.output import ExecutionOutcome
+from pyscripts.runtime.target import ResolvedEndpoint, ServiceDispatch, ServiceReply
+
+logger = logging.getLogger(__name__)
+
+MAX_DEPTH = 16
+MAX_SERVICE_DEPTH = 8
+MAX_CALLS = 1024
+
+
+@dataclass(frozen=True)
+class Registry:
+    routes: dict[str, dict[str, ResolvedEndpoint]]
+    grants: set[tuple[uuid.UUID, uuid.UUID, str]]
+    expires_at: float
+
+
+@dataclass
+class _Root:
+    deadline: float
+    task: asyncio.Task
+    pinned: dict[str, dict[str, ResolvedEndpoint]] = field(default_factory=dict)
+    trace: list[dict] = field(default_factory=list)
+    log_bytes: int = 0
+
+
+@dataclass
+class _Caller:
+    root: _Root
+    request_id: uuid.UUID
+    path: tuple[uuid.UUID, ...]
+    depth: int
+    deadline: float
+    children: set[asyncio.Task] = field(default_factory=set)
+
+
+class _SignedArtifacts:
+    @staticmethod
+    def distribution_uri(uri: str) -> str:
+        # The gateway signs links when publishing routes, never sends store keys.
+        return uri
+
+
+def _arguments(
+    spec: EndpointDefinition,
+    target: ResolvedEndpoint,
+    args: tuple,
+    kwargs: dict[str, Any],
+) -> dict[str, Any]:
+    order = target.parameter_order
+    if len(args) > len(order) or kwargs.keys() & set(order[: len(args)]):
+        raise TypeError("invalid positional arguments")
+    values = {**dict(zip(order, args, strict=False)), **kwargs}
+    required = spec.parameters.keys() - set(target.optional_parameters)
+    if not required <= values.keys() <= spec.parameters.keys():
+        raise TypeError("parameter names differ from target contract")
+    for name, value in values.items():
+        validate_native(value, spec.parameters[name], ("params", name))
+    return values
+
+
+class ServiceRouter:
+    """One scheduler for ingress and nested calls, with a replaceable route snapshot."""
+
+    def __init__(self, settings: Any, owner: str, registry: Registry):
+        self.owner = owner
+        self.registry = registry
+        self.scheduler = ProfilePoolScheduler(settings, _SignedArtifacts())
+        self.scheduler.start()
+        self.roots: dict[uuid.UUID, _Root] = {}
+        self.callers: dict[str, _Caller] = {}
+        self.max_log_bytes = settings.invocation_log_max_bytes
+        self.invocation_timeout_seconds = settings.invocation_timeout_seconds
+        self.retiring: set[str] = set()
+
+    def _check_owner(self, owner: str) -> None:
+        if not secrets.compare_digest(owner, self.owner):
+            raise PermissionError("scheduler control access denied")
+
+    async def publish(self, owner: str, registry: Registry) -> None:
+        self._check_owner(owner)
+        if registry.expires_at >= self.registry.expires_at:
+            self.registry = registry
+
+    async def status(self, owner: str, profiles: list) -> list[dict]:
+        self._check_owner(owner)
+        for profile in profiles:
+            self.scheduler.register_runtime_profile(
+                environment_digest=profile.key,
+                profile_ref=profile.profile_ref,
+                worker_pool=profile.worker_pool,
+                runtime_env=profile.runtime_env,
+            )
+        return await self.scheduler.actor_pool_statuses()
+
+    async def retire(self, owner: str, digest: str, timeout: float) -> bool:
+        self._check_owner(owner)
+        self.retiring.add(digest)
+        # A root may reuse an already pinned environment later in the call.
+        if any(
+            t.environment_digest == digest
+            for root in self.roots.values()
+            for endpoints in root.pinned.values()
+            for t in endpoints.values()
+        ):
+            return False
+        return await self.scheduler.retire_profile(digest, timeout)
+
+    async def in_use(self, owner: str, service_id: uuid.UUID) -> bool:
+        self._check_owner(owner)
+        return any(
+            t.service_id == service_id
+            for root in self.roots.values()
+            for endpoints in root.pinned.values()
+            for t in endpoints.values()
+        )
+
+    async def close(self, owner: str) -> None:
+        self._check_owner(owner)
+        tasks = [root.task for root in self.roots.values()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await self.scheduler.close()
+
+    async def cancel(self, owner: str, request_id: uuid.UUID) -> list[dict] | None:
+        self._check_owner(owner)
+        root = self.roots.get(request_id)
+        if root is None:
+            return None
+        root.task.cancel()
+        await asyncio.gather(root.task, return_exceptions=True)
+        return root.trace
+
+    async def execute(
+        self,
+        owner: str,
+        target: ResolvedEndpoint,
+        request_id: uuid.UUID,
+        payload: Any,
+        grpc: bool,
+        deadline: float,
+    ) -> tuple[ExecutionOutcome, list]:
+        self._check_owner(owner)
+        if request_id in self.roots:
+            raise RuntimeError("duplicate running invocation")
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise TimeoutError("invocation deadline exceeded")
+        root = _Root(time.monotonic() + remaining, asyncio.current_task())
+        self.roots[request_id] = root
+        try:
+            async with asyncio.timeout(remaining):
+                result = await self._dispatch(
+                    _Caller(root, request_id, (target.service_id,), 0, root.deadline),
+                    target,
+                    payload,
+                    grpc,
+                )
+            return result, root.trace
+        finally:
+            self.roots.pop(request_id, None)
+
+    async def _dispatch(
+        self,
+        caller: _Caller,
+        target: ResolvedEndpoint,
+        payload: Any,
+        grpc: bool = False,
+    ) -> ExecutionOutcome:
+        if target.task_type == "compute":
+            if grpc:
+                return await self.scheduler.execute_grpc(
+                    target, caller.request_id, payload
+                )
+            return await self.scheduler.execute(
+                target, caller.request_id, payload, internal_depth=caller.depth
+            )
+
+        # Only the router chooses caller identity and lineage. A user-provided
+        # service name, header or request ID never grants access.
+        token = secrets.token_urlsafe(32)
+        self.callers[token] = caller
+        dispatch = ServiceDispatch(
+            ray.get_runtime_context().current_actor, token, caller.depth,
+            self.invocation_timeout_seconds,
+        )
+        try:
+            operation = self.scheduler.execute_grpc if grpc else self.scheduler.execute
+            return await operation(
+                target, caller.request_id, payload, dispatch=dispatch
+            )
+        finally:
+            self.callers.pop(token, None)
+            children = tuple(caller.children)
+            for child in children:
+                child.cancel()
+            if children:
+                await asyncio.gather(*children, return_exceptions=True)
+
+    def _resolve(
+        self, parent: _Caller, name: str, endpoint: str
+    ) -> ResolvedEndpoint | ServiceReply:
+        if self.registry.expires_at <= time.time():
+            return ServiceReply(
+                code="UNAVAILABLE", message="service routing snapshot expired"
+            )
+        current = self.registry.routes.get(name, {})
+        live = current.get(endpoint)
+        if (
+            not live
+            or "service" not in live.io_type
+            or (parent.path[-1], live.service_id, endpoint) not in self.registry.grants
+        ):
+            return ServiceReply(
+                code="PERMISSION_DENIED", message="target unavailable or not authorized"
+            )
+        if live.service_id in parent.path:
+            return ServiceReply(code="CALL_CYCLE", message="circular service call")
+        pinned = parent.root.pinned.get(name, current)
+        target = pinned.get(endpoint)
+        if (
+            not target
+            or target.service_id != live.service_id
+            or "service" not in target.io_type
+        ):
+            return ServiceReply(
+                code="VERSION_MISMATCH",
+                message="endpoint unavailable in pinned release",
+            )
+        if (
+            name not in parent.root.pinned
+            and target.environment_digest in self.retiring
+        ):
+            return ServiceReply(code="UNAVAILABLE", message="environment retiring")
+        return target
+
+    async def call(
+        self,
+        token: str,
+        name: str,
+        endpoint: str,
+        args: tuple,
+        kwargs: dict,
+        local_depth: int,
+    ) -> ServiceReply:
+        parent = self.callers.get(token)
+        if parent is None:
+            return ServiceReply(
+                code="PERMISSION_DENIED", message="caller is no longer active"
+            )
+        root = parent.root
+        depth = max(parent.depth, local_depth) + 1
+        if depth > MAX_DEPTH or len(parent.path) > MAX_SERVICE_DEPTH:
+            return ServiceReply(
+                code="DEPTH_EXCEEDED", message="internal call depth limit exceeded"
+            )
+        if len(root.trace) >= MAX_CALLS:
+            return ServiceReply(
+                code="CALL_LIMIT", message="service call budget exhausted"
+            )
+        if time.monotonic() >= parent.deadline:
+            return ServiceReply(code="TIMEOUT", message="parent deadline expired")
+
+        started = time.monotonic()
+        call_id = uuid.uuid4()
+        entry = {
+            "id": str(call_id),
+            "parent_id": str(parent.request_id),
+            "service": name,
+            "endpoint": endpoint,
+            "depth": len(parent.path),
+            "status": "FAILED",
+            "duration_ms": 0,
+        }
+        root.trace.append(entry)
+        task = asyncio.current_task()
+        parent.children.add(task)
+        try:
+            result = await self._invoke(
+                parent, name, endpoint, call_id, depth, args, kwargs, entry
+            )
+            if result.code:
+                entry["code"] = result.code
+            else:
+                entry["status"] = "SUCCEEDED"
+            return result
+        except asyncio.CancelledError:
+            entry["status"] = "CANCELLED"
+            raise
+        except TimeoutError:
+            entry["status"] = "TIMED_OUT"
+            entry["code"] = "TIMEOUT"
+            return ServiceReply(code="TIMEOUT", message="service call timed out")
+        except PoolOverloadedError:
+            entry["code"] = "OVERLOADED"
+            return ServiceReply(code="OVERLOADED", message="target capacity exhausted")
+        except Exception as exc:  # noqa: BLE001 - redact all downstream exceptions
+            # Never expose target exceptions, arguments, storage URLs or logs to the caller.
+            logger.warning(
+                "Service call %s unavailable (%s)", call_id, type(exc).__name__
+            )
+            entry["code"] = "UNAVAILABLE"
+            return ServiceReply(
+                code="UNAVAILABLE", message="service execution unavailable"
+            )
+        finally:
+            entry["duration_ms"] = round((time.monotonic() - started) * 1000, 2)
+            parent.children.discard(task)
+
+    async def _invoke(
+        self,
+        parent: _Caller,
+        name: str,
+        endpoint: str,
+        call_id: uuid.UUID,
+        depth: int,
+        args: tuple,
+        kwargs: dict,
+        entry: dict,
+    ) -> ServiceReply:
+        target = self._resolve(parent, name, endpoint)
+        if isinstance(target, ServiceReply):
+            return target
+        spec = EndpointDefinition.from_manifest(
+            next(item for item in target.endpoint_manifest if item["id"] == endpoint)
+        )
+        try:
+            payload = _arguments(spec, target, args, kwargs)
+        except (TypeError, ContractValidationError):
+            return ServiceReply(
+                code="INVALID_ARGUMENT",
+                message="parameters do not match target contract",
+            )
+
+        # There is no await between resolution and pinning, even for concurrent siblings.
+        root = parent.root
+        root.pinned.setdefault(name, self.registry.routes[name])
+        entry.update(
+            service_id=str(target.service_id),
+            revision=target.revision,
+            task_type=target.task_type,
+            environment_digest=target.environment_digest,
+            artifact_digest=target.artifact_digest,
+            revision_id=str(target.revision_id),
+            runtime_profile=target.runtime_profile,
+            runtime_profile_version_id=str(target.runtime_profile_version_id)
+            if target.runtime_profile_version_id
+            else None,
+            config_version_id=str(target.config_version_id)
+            if target.config_version_id
+            else None,
+        )
+        # A downstream override can shorten, but never extend, its caller's budget.
+        timeout = target.timeout_seconds(self.invocation_timeout_seconds)
+        deadline = min(parent.deadline, time.monotonic() + timeout)
+        child = _Caller(root, call_id, (*parent.path, target.service_id), depth, deadline)
+        async with asyncio.timeout(max(0, deadline - time.monotonic())):
+            outcome = await self._dispatch(child, target, payload)
+        # Child logs are administrator-only and bounded across the whole tree.
+        logs = []
+        for chunk in outcome.logs:
+            remaining = self.max_log_bytes - root.log_bytes
+            if remaining <= 0:
+                entry["logs_truncated"] = True
+                break
+            data = chunk.content.replace("\x00", "�").encode("utf-8", "replace")
+            if len(data) > remaining:
+                entry["logs_truncated"] = True
+                data = data[:remaining]
+            logs.append(
+                {"stream": chunk.stream, "content": data.decode("utf-8", "ignore")}
+            )
+            root.log_bytes += len(data)
+        if outcome.logs_truncated:
+            entry["logs_truncated"] = True
+        if logs:
+            entry["logs"] = logs
+        if not outcome.succeeded:
+            return ServiceReply(code="CHILD_FAILED", message="target Hook failed")
+        try:
+            validate_native(outcome.value, spec.response_schema, ("result",))
+        except ContractValidationError:
+            return ServiceReply(
+                code="INVALID_RESULT", message="target returned an invalid result"
+            )
+        return ServiceReply(value=outcome.value)
+
+
+# Owned by the gateway's Ray job. No automatic replay of side-effecting calls.
+RouterActor = ray.remote(
+    num_cpus=0, max_concurrency=10000, max_restarts=0, max_task_retries=0
+)(ServiceRouter)

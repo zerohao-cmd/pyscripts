@@ -7,18 +7,12 @@ import zipfile
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from oidc_provider import login_admin
 from pydantic import SecretStr
 
 from pyscripts.api import create_app
 from pyscripts.config import Settings
 
-
-def login_admin(client: TestClient) -> None:
-    response = client.post(
-        "/auth/login",
-        json={"password": "test-admin-password"},
-    )
-    assert response.status_code == 200, response.text
 
 def _build_artifact(
     tmp_path: Path,

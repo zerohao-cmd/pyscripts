@@ -12,6 +12,8 @@ from packaging.version import InvalidVersion, Version
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 from sc_hook._config import check_schema
 
+from pyscripts.runtime.target import manifest_timeout
+
 SERVICE_NAME = re.compile(r"^[a-z][a-z0-9_-]{1,63}$")
 PROTO_FULL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
 PROTO_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -202,14 +204,17 @@ class EndpointSpec(BaseModel):
     id: str
     task_type: Literal["io", "compute"]
     entrypoint: str
-    io_type: list[Literal["rest", "grpc", "inner"]] = Field(
+    io_type: list[Literal["rest", "grpc", "inner", "service"]] = Field(
         default_factory=lambda: ["rest"], min_length=1
     )
     parameters: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    # Python binding metadata travels separately from the flat public wire schema.
+    service_signature: dict[str, list[str]] | None = None
     response_schema: dict[str, Any] = Field(default_factory=dict)
     grpc: GrpcEndpointSpec | None = None
     num_cpus: float | None = Field(default=None, gt=0)
     num_gpus: float | None = Field(default=None, ge=0)
+    time_out: float | None = Field(default=None, gt=0, strict=True, allow_inf_nan=False)
 
     model_config = {"extra": "forbid"}
 
@@ -233,8 +238,8 @@ class EndpointSpec(BaseModel):
     @field_validator("io_type")
     @classmethod
     def unique_io_types(
-        cls, values: list[Literal["rest", "grpc", "inner"]]
-    ) -> list[Literal["rest", "grpc", "inner"]]:
+        cls, values: list[Literal["rest", "grpc", "inner", "service"]]
+    ) -> list[Literal["rest", "grpc", "inner", "service"]]:
         if len(values) != len(set(values)):
             raise ValueError("io_type values must be unique")
         return values
@@ -271,14 +276,18 @@ class EndpointSpec(BaseModel):
             "grpc",
             "num_cpus",
             "num_gpus",
+            "$time_out",
         }
+        if not isinstance(value.get("time_out"), dict):
+            metadata_fields.add("time_out")
         return cls.model_validate(
             {
                 **{
                     name: item
                     for name, item in value.items()
-                    if name in metadata_fields
+                    if name in metadata_fields and name != "$time_out"
                 },
+                "time_out": manifest_timeout(value),
                 "parameters": {
                     name: item
                     for name, item in value.items()
@@ -292,9 +301,13 @@ class EndpointSpec(BaseModel):
 
         manifest = self.model_dump(
             mode="json",
-            exclude={"parameters"},
+            exclude={"parameters", "service_signature"},
             exclude_none=True,
         )
+        # Use a non-identifier key only when an existing business parameter
+        # occupies the metadata name in the flat wire manifest.
+        if "time_out" in self.parameters and "time_out" in manifest:
+            manifest["$time_out"] = manifest.pop("time_out")
         manifest.update(self.parameters)
         return manifest
 
@@ -688,6 +701,7 @@ class RevisionDetailResponse(RevisionResponse):
 
 
 class ServiceDetailResponse(ServiceResponse):
+    invocation_timeout_seconds: float
     revision_count: int
     active_revision: RevisionDetailResponse | None
     endpoints: list[dict[str, Any]]
@@ -761,27 +775,10 @@ class ContractResponse(BaseModel):
     proto_bundle_url: str
 
 
-class AdminLoginRequest(BaseModel):
-    password: str = Field(min_length=1, max_length=1024)
-
-    model_config = {"extra": "forbid"}
-
-
-class AdminPasswordChangeRequest(BaseModel):
-    current_password: str = Field(min_length=1, max_length=1024)
-    new_password: str = Field(min_length=12, max_length=1024)
-
-    model_config = {"extra": "forbid"}
-
-    @model_validator(mode="after")
-    def password_must_change(self) -> AdminPasswordChangeRequest:
-        if self.current_password == self.new_password:
-            raise ValueError("new password must differ from current password")
-        return self
-
-
 class AdminSessionResponse(BaseModel):
+    user_id: uuid.UUID
     username: str
+    email: str | None
     expires_at: datetime
 
 

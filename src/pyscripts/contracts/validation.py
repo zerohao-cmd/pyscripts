@@ -58,12 +58,20 @@ def encode_value(
     return _convert_value(value, schema, location, encode=True)
 
 
+def validate_native(
+    value: Any, schema: Mapping[str, Any], location: tuple[str | int, ...]
+) -> None:
+    """Validate a Ray-native payload without base64 or JSON transport conversion."""
+    _convert_value(value, schema, location, encode=True, native=True)
+
+
 def _convert_value(
     value: Any,
     schema: Mapping[str, Any],
     location: tuple[str | int, ...],
     *,
     encode: bool,
+    native: bool = False,
 ) -> Any:
     kind = schema.get("type")
 
@@ -85,14 +93,14 @@ def _convert_value(
                 converted[name] = child
             else:
                 converted[name] = _convert_value(
-                    child, properties[name], (*location, name), encode=encode
+                    child, properties[name], (*location, name), encode=encode, native=native
                 )
         return converted
     if kind == "List":
         if not isinstance(value, list):
             reject("expected an array")
         return [
-            _convert_value(child, schema["items"], (*location, index), encode=encode)
+            _convert_value(child, schema["items"], (*location, index), encode=encode, native=native)
             for index, child in enumerate(value)
         ]
     if kind in _SIGNED_32 | _SIGNED_64 | _UNSIGNED_32 | _UNSIGNED_64:
@@ -129,12 +137,16 @@ def _convert_value(
             if kind == "Bytes":
                 if not isinstance(value, bytes):
                     reject("expected bytes")
+                if native:
+                    return value
                 payload = value
             else:
                 import pyarrow
 
                 if not isinstance(value, pyarrow.Table):
                     reject("expected a pyarrow.Table")
+                if native:
+                    return value
                 try:
                     sink = pyarrow.BufferOutputStream()
                     with pyarrow.ipc.new_stream(sink, value.schema) as writer:
@@ -164,6 +176,8 @@ def _convert_value(
         if encode:
             if type(value) is not date:
                 reject("expected a datetime.date")
+            if native:
+                return value
             return {"year": value.year, "month": value.month, "day": value.day}
         fields = decode_value(value, _DATE_SCHEMA, location)
         try:
@@ -180,6 +194,8 @@ def _convert_value(
                 reject("expected a datetime without timezone")
             if kind == "DatetimeTz" and offset is None:
                 reject("expected a datetime with timezone")
+            if native:
+                return value
             try:
                 timestamp = datetime_to_milliseconds(value)
             except (ValueError, OverflowError, OSError):

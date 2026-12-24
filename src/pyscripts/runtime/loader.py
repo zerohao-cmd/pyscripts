@@ -35,6 +35,7 @@ from pyscripts.runtime.protobuf import (
     generated_response_value,
     load_grpc_codecs,
 )
+from pyscripts.runtime.target import manifest_timeout
 
 TaskType = Literal["io", "compute"]
 VersionState = Literal["LOADING", "READY", "DRAINING"]
@@ -159,6 +160,7 @@ class EndpointDefinition:
     parameters: dict[str, dict[str, Any]] = field(default_factory=dict)
     response_schema: dict[str, Any] = field(default_factory=dict)
     io_type: tuple[str, ...] = ("rest",)
+    time_out: float | None = None
 
     @classmethod
     def from_manifest(cls, value: Mapping[str, Any]) -> EndpointDefinition:
@@ -196,6 +198,7 @@ class EndpointDefinition:
             },
             response_schema=dict(value.get("response_schema", {})),
             io_type=tuple(value.get("io_type", ["rest"])),
+            time_out=manifest_timeout(value),
         )
 
 
