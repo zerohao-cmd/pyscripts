@@ -7,8 +7,10 @@ import logging
 import secrets
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any
+from itertools import islice
+from typing import Any, NamedTuple
 
 import ray
 
@@ -25,6 +27,22 @@ MAX_SERVICE_DEPTH = 8
 MAX_CALLS = 1024
 
 
+class VersionKey(NamedTuple):
+    service_id: uuid.UUID
+    revision_id: uuid.UUID
+    config_version_id: uuid.UUID | None
+    runtime_profile_version_id: uuid.UUID | None
+
+    @classmethod
+    def of(cls, target: ResolvedEndpoint) -> VersionKey:
+        return cls(
+            target.service_id,
+            target.revision_id,
+            target.config_version_id,
+            target.runtime_profile_version_id,
+        )
+
+
 @dataclass(frozen=True)
 class Registry:
     routes: dict[str, dict[str, ResolvedEndpoint]]
@@ -36,7 +54,9 @@ class Registry:
 class _Root:
     deadline: float
     task: asyncio.Task
+    request_id: uuid.UUID
     pinned: dict[str, dict[str, ResolvedEndpoint]] = field(default_factory=dict)
+    pin_keys: list[VersionKey] = field(default_factory=list)
     trace: list[dict] = field(default_factory=list)
     log_bytes: int = 0
 
@@ -86,6 +106,12 @@ class ServiceRouter:
         self.scheduler.start()
         self.roots: dict[uuid.UUID, _Root] = {}
         self.callers: dict[str, _Caller] = {}
+        # Only scalar identifiers and timestamps. Never export routes, call
+        # arguments, traces, signed URLs or configuration snapshots.
+        self.pins: Counter[VersionKey] = Counter()
+        self.inflight: dict[
+            tuple[VersionKey, str], dict[uuid.UUID, tuple[uuid.UUID, float]]
+        ] = {}
         self.max_log_bytes = settings.invocation_log_max_bytes
         self.invocation_timeout_seconds = settings.invocation_timeout_seconds
         self.retiring: set[str] = set()
@@ -109,6 +135,31 @@ class ServiceRouter:
                 runtime_env=profile.runtime_env,
             )
         return await self.scheduler.actor_pool_statuses()
+
+    async def monitor(self, owner: str) -> dict:
+        self._check_owner(owner)
+        # Insertion order gives the oldest outstanding call, including when
+        # siblings finish out of order. No actor discovery on a monitor read.
+        return {
+            "pins": dict(self.pins),
+            "calls": [
+                (key, endpoint, len(calls), next(iter(calls.values()))[1])
+                for (key, endpoint), calls in self.inflight.items()
+            ],
+            "pools": list(self.scheduler.pool_samples.values()),
+        }
+
+    async def monitor_calls(
+        self, owner: str, key: VersionKey, endpoint: str, offset: int, limit: int
+    ) -> list[tuple]:
+        self._check_owner(owner)
+        calls = self.inflight.get((key, endpoint), {})
+        return [
+            (call_id, root_id, started)
+            for call_id, (root_id, started) in islice(
+                calls.items(), offset, offset + limit
+            )
+        ]
 
     async def retire(self, owner: str, digest: str, timeout: float) -> bool:
         self._check_owner(owner)
@@ -164,7 +215,7 @@ class ServiceRouter:
         remaining = deadline - time.time()
         if remaining <= 0:
             raise TimeoutError("invocation deadline exceeded")
-        root = _Root(time.monotonic() + remaining, asyncio.current_task())
+        root = _Root(time.monotonic() + remaining, asyncio.current_task(), request_id)
         self.roots[request_id] = root
         try:
             async with asyncio.timeout(remaining):
@@ -177,6 +228,10 @@ class ServiceRouter:
             return result, root.trace
         finally:
             self.roots.pop(request_id, None)
+            for key in root.pin_keys:
+                self.pins[key] -= 1
+                if not self.pins[key]:
+                    del self.pins[key]
 
     async def _dispatch(
         self,
@@ -352,7 +407,11 @@ class ServiceRouter:
 
         # There is no await between resolution and pinning, even for concurrent siblings.
         root = parent.root
-        root.pinned.setdefault(name, self.registry.routes[name])
+        key = VersionKey.of(target)
+        if name not in root.pinned:
+            root.pinned[name] = self.registry.routes[name]
+            root.pin_keys.append(key)
+            self.pins[key] += 1
         entry.update(
             service_id=str(target.service_id),
             revision=target.revision,
@@ -372,8 +431,16 @@ class ServiceRouter:
         timeout = target.timeout_seconds(self.invocation_timeout_seconds)
         deadline = min(parent.deadline, time.monotonic() + timeout)
         child = _Caller(root, call_id, (*parent.path, target.service_id), depth, deadline)
-        async with asyncio.timeout(max(0, deadline - time.monotonic())):
-            outcome = await self._dispatch(child, target, payload)
+        group = (key, endpoint)
+        calls = self.inflight.setdefault(group, {})
+        calls[call_id] = (root.request_id, time.time())
+        try:
+            async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                outcome = await self._dispatch(child, target, payload)
+        finally:
+            del calls[call_id]
+            if not calls:
+                del self.inflight[group]
         # Child logs are administrator-only and bounded across the whole tree.
         logs = []
         for chunk in outcome.logs:

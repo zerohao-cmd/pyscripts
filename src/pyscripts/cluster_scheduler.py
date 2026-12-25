@@ -21,7 +21,7 @@ from pyscripts.db import session_scope
 from pyscripts.models import InvocationExecution
 from pyscripts.runtime.directory import ProfilePoolScheduler
 from pyscripts.runtime.profiles import RuntimeProfileValidationError
-from pyscripts.runtime.router import Registry, RouterActor
+from pyscripts.runtime.router import Registry, RouterActor, VersionKey
 from pyscripts.runtime.target import ResolvedEndpoint
 from pyscripts.storage import ArtifactStoreError
 
@@ -135,6 +135,24 @@ class ClusterScheduler(ProfilePoolScheduler):
         router = await self._connect()
         return await self._wait(
             router, router.status.remote(self._owner, list(self._profiles.values()))
+        )
+
+    async def monitor(self) -> dict:
+        # A dashboard read must not start Ray or create actors on an idle system.
+        router = self._router
+        if router is None:
+            return {"pins": {}, "calls": [], "pools": []}
+        return await self._wait(router, router.monitor.remote(self._owner))
+
+    async def monitor_calls(
+        self, key: VersionKey, endpoint: str, offset: int, limit: int
+    ) -> list[tuple]:
+        router = self._router
+        if router is None:
+            return []
+        return await self._wait(
+            router,
+            router.monitor_calls.remote(self._owner, key, endpoint, offset, limit),
         )
 
     async def retire_profile(

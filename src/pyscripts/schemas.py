@@ -811,6 +811,8 @@ class PublicEndpointResponse(BaseModel):
     id: str
     task_type: Literal["io", "compute"]
     io_type: list[Literal["rest", "grpc"]]
+    timeout_seconds: float
+    timeout_source: Literal["hook", "global"]
     parameters: dict[str, dict[str, Any]]
     response_schema: dict[str, Any]
     rest_path: str | None = None

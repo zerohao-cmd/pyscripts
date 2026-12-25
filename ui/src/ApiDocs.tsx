@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, onCleanup, onMount, Show, type Component } from "solid-js";
 
 import { api } from "./api";
+import { copyText } from "./clipboard";
 import { Icon } from "./icons";
 import type { PublicService } from "./types";
 import {
@@ -16,23 +17,7 @@ const CodeBlock: Component<{ title: string; code: string; language?: string }> =
   const copy = async () => {
     clearTimeout(resetTimer);
     try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(props.code);
-      } else {
-        // The LAN deployment serves HTTP, where Clipboard API is unavailable.
-        const textarea = document.createElement("textarea");
-        textarea.value = props.code;
-        textarea.style.cssText = "position:fixed;left:-10000px;top:0";
-        document.body.append(textarea);
-        const previous = document.activeElement as HTMLElement | null;
-        try {
-          textarea.select();
-          if (!document.execCommand("copy")) throw new Error("copy unavailable");
-        } finally {
-          textarea.remove();
-          previous?.focus();
-        }
-      }
+      await copyText(props.code);
       setCopyState("已复制");
       resetTimer = setTimeout(() => setCopyState(""), 2000);
     } catch {
@@ -132,6 +117,12 @@ const ApiDocs: Component = () => {
           <Show when={!loading() && demo()}><p class="api-notice">{error() ? "目录暂不可用，下面展示 add 演示接口。" : `当前没有已上线的 ${transport.toUpperCase()} 接口，下面展示 add 演示接口。`}演示地址不可直接调用；发布对应协议的接口后会自动显示真实示例。</p></Show>
           <div class="api-selectors"><label class="field"><span>服务</span><select aria-label="服务" disabled={demo()} value={service().name} onChange={(event) => { setServiceName(event.currentTarget.value); setEndpointId(""); setDownloadError(""); }}><For each={demo() ? [demoService] : filtered()}>{(item) => <option value={item.name}>{item.name}</option>}</For></select></label><label class="field"><span>接口</span><select aria-label="接口" value={endpoint().id} disabled={demo()} onChange={(event) => setEndpointId(event.currentTarget.value)}><For each={service().endpoints}>{(item) => <option value={item.id}>{item.id}</option>}</For></select></label></div>
           <div class="api-endpoint-line"><span class={`method ${isRest ? "method--post" : "method--grpc"}`}>{isRest ? "POST" : "RPC"}</span><code>{isRest ? endpoint().rest_path : `${endpoint().grpc_service}/${endpoint().grpc_method}`}</code></div>
+          <div class="api-timeout">
+            <span>调用超时</span>
+            <Show when={endpoint().timeout_seconds} fallback={<span>{demo() ? "以已发布接口为准" : "暂未提供"}</span>}>
+              {seconds => <><strong>{seconds()} 秒</strong><span>{endpoint().timeout_source === "hook" ? "@hook 设置" : "全局默认"}</span></>}
+            </Show>
+          </div>
           <p class="api-caption">{demo() ? "演示接口" : `当前版本 ${service().revision}`} · {endpoint().task_type === "io" ? "IO 任务" : "计算任务"}</p>
           <Show when={!isRest}><button class="button button--outline button--small" type="button" disabled={demo() || downloading()} onClick={() => void downloadProto()}><Icon name="download" size={14} />{downloading() ? "正在获取契约…" : "下载当前服务 Proto"}</button><Show when={downloadError()}><p class="form-error" role="alert">{downloadError()}</p></Show></Show>
           <h3>请求参数</h3><Fields schema={requestSchema()} transport={transport} />
@@ -147,7 +138,8 @@ const ApiDocs: Component = () => {
 
         <section id="errors" class="api-section">
           <div class="api-section-title"><span class="api-step">02</span><div><h2>错误与执行状态</h2><p>先检查协议层错误，再检查业务执行状态。</p></div></div>
-          <Show when={isRest} fallback={<><p class="api-copy">连接、鉴权和调度错误通过 <code>grpc.RpcError</code> 返回。业务函数失败也可能返回正常 response，此时 <code>execution.status = PYSCRIPTS_EXECUTION_STATUS_FAILED</code>（2），查看 <code>execution.error</code> 和 <code>execution.logs</code>。只有状态为 SUCCEEDED（1）时才能使用业务结果。</p><CodeBlock title="捕获 gRPC 协议错误" language="python" code={`# 在客户端调用处捕获协议错误（需已创建 stub、request 并导入 grpc、os）\ntry:\n    response = stub.${endpoint().grpc_method}(\n        request,\n        metadata=(("authorization", "Bearer " + os.environ["PYSCRIPTS_API_TOKEN"]),),\n        timeout=60,\n    )\nexcept grpc.RpcError as error:\n    print(error.code(), error.details())\n    raise`} /></>}>
+          <p class="api-copy">服务端按接口的 <code>@hook(time_out=…)</code> 设置执行超时，未设置时使用全局默认值。超时会返回 <code>{isRest ? "HTTP 504" : "DEADLINE_EXCEEDED"}</code>。客户端的等待时间单独设置，请为网络传输预留时间。</p>
+          <Show when={isRest} fallback={<><p class="api-copy">连接、鉴权和调度错误通过 <code>grpc.RpcError</code> 返回。业务函数失败也可能返回正常 response，此时 <code>execution.status = PYSCRIPTS_EXECUTION_STATUS_FAILED</code>（2），查看 <code>execution.error</code> 和 <code>execution.logs</code>。只有状态为 SUCCEEDED（1）时才能使用业务结果。</p><CodeBlock title="捕获 gRPC 协议错误" language="python" code={`# 在客户端调用处捕获协议错误（需已创建 stub、request 并导入 grpc、os）\ntry:\n    response = stub.${endpoint().grpc_method}(\n        request,\n        metadata=(("authorization", "Bearer " + os.environ["PYSCRIPTS_API_TOKEN"]),),\n        timeout=${endpoint().timeout_seconds != null ? `${endpoint().timeout_seconds} + 5,  # 示例中额外预留 5 秒` : "60,  # 示例值，按实际接口调整"}\n    )\nexcept grpc.RpcError as error:\n    print(error.code(), error.details())\n    raise`} /></>}>
             <div class="api-table-wrap"><table class="api-table"><thead><tr><th>HTTP 状态</th><th>含义</th></tr></thead><tbody><For each={[["401", "API Token 缺失、错误或已撤销。"], ["404", "服务未运行、没有活动版本，或 REST 接口不存在。"], ["422", "参数类型、必填字段、范围或编码错误；detail[].loc 标识具体字段。"], ["502", "脚本执行链路发生异常。"], ["503", "运行环境暂时没有可用容量。"], ["504", "服务端执行超时。"], ["200 + FAILED", "业务函数失败或返回值不符合契约；result 为 null，日志保留。"]]}>{(row) => <tr><td><code>{row[0]}</code></td><td>{row[1]}</td></tr>}</For></tbody></table></div>
             <CodeBlock title="参数错误响应示例 · HTTP 422" language="json" code={JSON.stringify({ detail: [{ type: "contract_validation", loc: ["body", "items", 0, "quantity"], msg: "field is required" }] }, null, 2)} />
           </Show>

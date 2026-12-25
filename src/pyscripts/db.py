@@ -20,6 +20,7 @@ from pyscripts.models import (
     RevisionRuntimeProfile,
     Service,
     ServiceRelease,
+    inflight_index,
 )
 
 
@@ -43,6 +44,8 @@ async def create_schema(engine: AsyncEngine) -> None:
 
 def _create_and_upgrade_schema(connection: Connection) -> None:
     Base.metadata.create_all(connection)
+    # create_all skips indexes on tables that already exist.
+    inflight_index.create(connection, checkfirst=True)
     session_columns = {
         column["name"] for column in inspect(connection).get_columns("admin_sessions")
     }

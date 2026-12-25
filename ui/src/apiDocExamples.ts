@@ -94,6 +94,7 @@ export function schemaRows(schema: Schema, transport: Transport, path = "", dept
 
 export const demoEndpoint: PublicEndpoint = {
   id: "add", task_type: "compute", io_type: ["rest", "grpc"],
+  timeout_seconds: null, timeout_source: null,
   parameters: { x: { type: "Int64" }, y: { type: "Int64" } }, response_schema: { type: "Int64" },
   rest_path: "/v1/services/example/add",
   grpc_service: "pyscripts.generated.example_s11111111222233334444555555555555.v1.ExampleService", grpc_method: "Add",

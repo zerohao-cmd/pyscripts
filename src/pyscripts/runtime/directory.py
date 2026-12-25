@@ -7,7 +7,7 @@ import logging
 import math
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -84,6 +84,7 @@ class ProfilePoolScheduler:
         self._profile_locks: dict[str, asyncio.Lock] = {}
         self._profiles: dict[str, PoolProfile] = {}
         self._profile_traffic: dict[str, ProfileTraffic] = {}
+        self.pool_samples: dict[str, dict] = {}
         self._legacy_checked_profiles: set[str] = set()
         self._actor_creation_tasks: dict[
             tuple[str, int], asyncio.Task[Any | None]
@@ -188,7 +189,55 @@ class ProfilePoolScheduler:
                         "tier": "warm" if is_final_warm_actor else "hot",
                     },
                 )
+            # Ignore retired environments and replicas removed during this sweep.
+            profile = self._profiles.get(profile_key)
+            if profile is not None:
+                live = [
+                    c for c in candidates
+                    if self._actors.get((profile_key, c.replica)) is c.handle
+                ]
+                try:
+                    self._sample_pool(profile, live)
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    # A malformed worker sample must never interrupt idle cleanup.
+                    logger.warning("Invalid actor pool sample for %s", profile_key)
         return reaped
+
+    @staticmethod
+    def _pool_counts(candidates: list[ActorCandidate]) -> dict[str, int]:
+        states = Counter(c.status.get("state") for c in candidates)
+        return {
+            "hot_actors": states["SHARED_IO"] + states["SATURATED_IO"],
+            "warm_actors": states["IDLE"],
+            "draining_actors": states["DRAINING"],
+            "active_io": sum(int(c.status.get("active_io", 0)) for c in candidates),
+        }
+
+    def _sample_pool(
+        self, profile: PoolProfile, candidates: list[ActorCandidate]
+    ) -> None:
+        creating = sum(
+            key == profile.key and not task.done()
+            for (key, _), task in self._actor_creation_tasks.items()
+        )
+        loaded = Counter(
+            (version["service"], version["revision"])
+            for candidate in candidates
+            for version in candidate.status.get("versions", ())
+        )
+        self.pool_samples[profile.key] = {
+            "sampled_at": time.time(),
+            "runtime_profile": profile.profile_ref,
+            "worker_pool": profile.worker_pool,
+            "total_actors": len(candidates) + creating,
+            "creating_actors": creating,
+            "max_io_capacity": len(candidates) * self.settings.actor_max_io,
+            **self._pool_counts(candidates),
+            "loaded": [
+                {"service": service, "revision": revision, "replicas": replicas}
+                for (service, revision), replicas in loaded.items()
+            ],
+        }
 
     async def execute(
         self,
@@ -562,9 +611,11 @@ class ProfilePoolScheduler:
         await self._ensure_ray()
         lock = self._profile_locks.setdefault(runtime_profile, asyncio.Lock())
         async with lock:
-            if runtime_profile not in self._legacy_checked_profiles:
-                if await self._retire_legacy_actors(runtime_profile):
-                    self._legacy_checked_profiles.add(runtime_profile)
+            if (
+                runtime_profile not in self._legacy_checked_profiles
+                and await self._retire_legacy_actors(runtime_profile)
+            ):
+                self._legacy_checked_profiles.add(runtime_profile)
             await self._discover_actors(runtime_profile)
 
     async def _schedule_actor_count(
@@ -770,6 +821,7 @@ class ProfilePoolScheduler:
                     continue
         if not actors:
             self._profiles.pop(environment_digest, None)
+            self.pool_samples.pop(environment_digest, None)
             self._profile_traffic.pop(environment_digest, None)
             self._legacy_checked_profiles.discard(environment_digest)
             self._compute_limits.pop(environment_digest, None)
@@ -817,6 +869,7 @@ class ProfilePoolScheduler:
             if key is not None:
                 self._actors.pop(key, None)
         self._profiles.pop(environment_digest, None)
+        self.pool_samples.pop(environment_digest, None)
         self._profile_traffic.pop(environment_digest, None)
         self._legacy_checked_profiles.discard(environment_digest)
         self._compute_limits.pop(environment_digest, None)
@@ -891,29 +944,13 @@ class ProfilePoolScheduler:
                 pending_requests=0,
                 now=now,
             )
-            active_io = sum(
-                int(candidate.status.get("active_io", 0))
-                for candidate in candidates
-            )
+            counts = self._pool_counts(candidates)
             reserved = sum(
                 int(candidate.status.get("reserved_leases", 0))
                 for candidate in candidates
             )
             running = sum(
                 int(candidate.status.get("running_leases", 0))
-                for candidate in candidates
-            )
-            hot_count = sum(
-                candidate.status.get("state")
-                in {"SHARED_IO", "SATURATED_IO"}
-                for candidate in candidates
-            )
-            warm_count = sum(
-                candidate.status.get("state") == "IDLE"
-                for candidate in candidates
-            )
-            draining_count = sum(
-                candidate.status.get("state") == "DRAINING"
                 for candidate in candidates
             )
             total = len(candidates) + len(creating_replicas)
@@ -926,7 +963,7 @@ class ProfilePoolScheduler:
                 temperature = "COLD"
                 desired = 0
             elif (
-                hot_count > 0
+                counts["hot_actors"] > 0
                 or rate >= self.settings.actor_hot_request_rate
                 or desired > 1
             ):
@@ -988,10 +1025,7 @@ class ProfilePoolScheduler:
                     "total_actors": total,
                     "ready_actors": len(candidates),
                     "creating_actors": len(creating_replicas),
-                    "hot_actors": hot_count,
-                    "warm_actors": warm_count,
-                    "draining_actors": draining_count,
-                    "active_io": active_io,
+                    **counts,
                     "reserved_leases": reserved,
                     "running_leases": running,
                     "request_rate_per_second": rate,

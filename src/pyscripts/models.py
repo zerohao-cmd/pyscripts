@@ -19,6 +19,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -384,10 +385,19 @@ class RevisionContract(Base):
     )
 
 
+inflight_index = Index(
+    "ix_invocations_inflight",
+    "service_id", "revision_id", "endpoint_id",
+    postgresql_where=text("status IN ('ACCEPTED', 'RUNNING')"),
+    sqlite_where=text("status IN ('ACCEPTED', 'RUNNING')"),
+)
+
+
 class Invocation(Base):
     __tablename__ = "invocations"
     __table_args__ = (
         Index("ix_invocations_service_created", "service_id", "created_at"),
+        inflight_index,
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

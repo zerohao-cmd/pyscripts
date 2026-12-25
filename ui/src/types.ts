@@ -158,6 +158,8 @@ export interface PublicEndpoint {
   id: string;
   task_type: "io" | "compute";
   io_type: ("rest" | "grpc")[];
+  timeout_seconds: number | null;
+  timeout_source: "hook" | "global" | null;
   parameters: Record<string, Record<string, unknown>>;
   response_schema: Record<string, unknown>;
   rest_path: string | null;
@@ -329,4 +331,80 @@ export interface ServiceCall {
   duration_ms: number;
   logs?: Pick<InvocationLog, "stream" | "content">[];
   logs_truncated?: boolean;
+}
+
+export interface RuntimeSummary {
+  service_id: string;
+  service: string;
+  incoming: number;
+  cross_service: number | null;
+  pinned_roots: number | null;
+  active_versions: number;
+  draining_versions: number;
+  longest_seconds: number;
+}
+
+export interface RuntimeEndpoint {
+  endpoint_id: string;
+  transport: "REST" | "GRPC" | "SERVICE" | "LEGACY";
+  count: number;
+  longest_seconds: number;
+  timeout_seconds: number;
+}
+
+export interface RuntimeVersion {
+  revision_id: string;
+  revision: string;
+  config_version_id: string | null;
+  config_version: number | null;
+  runtime_profile_version_id: string | null;
+  runtime_profile: string;
+  state: "CURRENT" | "DRAINING" | "DRAINED" | "UNKNOWN" | "STOPPED";
+  incoming: number;
+  cross_service: number | null;
+  pinned_roots: number | null;
+  longest_seconds: number;
+  endpoints: RuntimeEndpoint[];
+}
+
+export interface RuntimeSnapshot {
+  sampled_at: string;
+  router_available: boolean;
+}
+
+export interface ServiceRuntime extends RuntimeSnapshot {
+  summary: RuntimeSummary;
+  versions: RuntimeVersion[];
+}
+
+export interface PoolSample {
+  sampled_at: string;
+  runtime_profile: string;
+  worker_pool: string;
+  total_actors: number;
+  hot_actors: number;
+  warm_actors: number;
+  draining_actors: number;
+  creating_actors: number;
+  active_io: number;
+  max_io_capacity: number;
+  loaded: { service: string; revision: string; replicas: number }[];
+}
+
+export interface RuntimeOverview extends RuntimeSnapshot {
+  services: RuntimeSummary[];
+  pools: PoolSample[];
+  pool_interval_seconds: number;
+}
+
+export interface LiveCall {
+  id: string;
+  root_id: string;
+  started_at: string;
+  status: string;
+  endpoint_id: string;
+  transport: string;
+  revision_id: string;
+  config_version_id: string | null;
+  runtime_profile_version_id: string | null;
 }

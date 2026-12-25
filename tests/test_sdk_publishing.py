@@ -84,6 +84,7 @@ def test_grpc_contract_publishes_persistent_proto_bundle(
             database_url=SecretStr(f"sqlite+aiosqlite:///{tmp_path / 'api.db'}"),
             contract_cache_root=tmp_path / "contracts",
             actor_cache_root=tmp_path / "runtime",
+            invocation_timeout_seconds=3600,
             grpc_host="127.0.0.1",
             grpc_port=0,
             ray_use_label_selector=False,
@@ -148,6 +149,8 @@ def test_grpc_contract_publishes_persistent_proto_bundle(
         catalog = catalog_response.json()
         assert catalog[0]["name"] == "math-service"
         assert catalog[0]["endpoints"][0]["grpc_method"] == "Add"
+        assert catalog[0]["endpoints"][0]["timeout_seconds"] == 3600
+        assert catalog[0]["endpoints"][0]["timeout_source"] == "global"
         assert catalog[0]["grpc_contract_url"].endswith("/proto.zip")
         assert client.get(catalog[0]["grpc_contract_url"]).status_code == 200
         assert client.get("/admin/services").status_code == 401

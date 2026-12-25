@@ -23,7 +23,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from pyscripts import auth, config_api, service_calls
+from pyscripts import auth, config_api, monitoring, service_calls
 from pyscripts import service_config as configs
 from pyscripts.api_tokens import bearer_token, hash_api_token, issue_api_token
 from pyscripts.cluster_scheduler import ClusterScheduler as ProfilePoolScheduler
@@ -171,6 +171,9 @@ def create_app(
         )
         profile_scheduler.start()
         app.state.profile_scheduler = profile_scheduler
+        app.state.monitor = monitoring.RuntimeMonitor(
+            app.state.session_factory, profile_scheduler, app_settings
+        )
         app.state.runtime_profile_validator = (
             runtime_profile_validator or RayRuntimeEnvironmentValidator(app_settings)
         )
@@ -239,6 +242,7 @@ def create_app(
     app = FastAPI(title="pyscripts", version="0.1.0", lifespan=lifespan)
     config_api.install(app)
     app.include_router(service_calls.router)
+    app.include_router(monitoring.router)
     app.state.settings = app_settings
     auth.install(app, app_settings)
 
@@ -1719,6 +1723,10 @@ def create_app(
                     id=endpoint.id,
                     task_type=endpoint.task_type,
                     io_type=public_transports,
+                    timeout_seconds=target.timeout_seconds(
+                        app_settings.invocation_timeout_seconds
+                    ),
+                    timeout_source="hook" if target.time_out is not None else "global",
                     parameters=endpoint.parameters,
                     response_schema=endpoint.response_schema,
                     rest_path=rest_path,

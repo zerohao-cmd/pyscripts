@@ -14,7 +14,10 @@ import { ServiceCallsPanel, ServiceCallTrace } from "./ServiceCallsPanel";
 import { ServiceConfigPanel } from "./ServiceConfigPanel";
 import { needsConfig } from "./serviceConfig";
 import { ApiError, api } from "./api";
+import { InvocationId } from "./InvocationId";
+import { ActorPools, RuntimeOverviewBar, ServiceMonitor } from "./RuntimeMonitor";
 import { Icon, type IconName } from "./icons";
+import { VersionList } from "./VersionList";
 import { latestRuntimeVersion, runtimeVersionInput } from "./runtimeProfiles";
 import type {
   ApiToken,
@@ -112,6 +115,13 @@ function grpcMethodName(service: string, method: string): string {
   const serviceName = service.split(".").filter(Boolean).at(-1) ?? service;
   return `${serviceName}/${method}`;
 }
+
+const callTypes = {
+  rest: "REST",
+  grpc: "gRPC",
+  inner: "服务内调用",
+  service: "跨服务调用",
+};
 
 const StatusBadge: Component<{ value: string }> = (props) => {
   const tone = () => {
@@ -449,6 +459,8 @@ const RuntimeProfileDetailModal: Component<{
   profile: RuntimeProfileVersion;
   onClose: () => void;
   onCreateVersion: () => void;
+  onActivate: () => void;
+  onRetire: () => void;
 }> = (props) => {
   const installed = createMemo(() => Object.entries(props.profile.resolved_dependencies)
     .sort(([left], [right]) => left.localeCompare(right)));
@@ -460,7 +472,7 @@ const RuntimeProfileDetailModal: Component<{
           <div><dt>状态</dt><dd><StatusBadge value={props.profile.status} />{props.profile.id === props.label.active_version_id && <span class="muted"> · 当前活动版本</span>}</dd></div>
           <div><dt>服务引用</dt><dd>{props.profile.reference_count}</dd></div>
           <div><dt>Python</dt><dd class="mono">{props.profile.python_version}</dd></div>
-          <div><dt>Worker 类型</dt><dd class="mono">{props.profile.worker_pool}</dd></div>
+          <div><dt>节点类型</dt><dd class="mono">{props.profile.worker_pool}</dd></div>
           <div><dt>创建时间</dt><dd>{formatDate(props.profile.created_at)}</dd></div>
           <div><dt>校验时间</dt><dd>{formatDate(props.profile.validated_at)}</dd></div>
           <Show when={props.profile.retired_at}><div><dt>停用时间</dt><dd>{formatDate(props.profile.retired_at)}</dd></div></Show>
@@ -494,6 +506,14 @@ const RuntimeProfileDetailModal: Component<{
         </Show>
         <footer class="modal__footer">
           <button class="button button--ghost" type="button" onClick={props.onClose}>关闭</button>
+          <Show when={props.profile.status === "READY"}>
+            <button class="button button--outline" type="button" onClick={props.onActivate}>激活</button>
+          </Show>
+          <Show when={["READY", "FAILED", "RETIRING"].includes(props.profile.status)
+            && props.profile.id !== props.label.active_version_id && props.profile.reference_count === 0}>
+            <button class="button button--danger" type="button" disabled={props.profile.status === "RETIRING"}
+              onClick={props.onRetire}>停用</button>
+          </Show>
           <button class="button button--primary" type="button" onClick={props.onCreateVersion}><Icon name="plus" />基于此版本创建</button>
         </footer>
       </div>
@@ -707,13 +727,17 @@ const InvocationTable: Component<{
   >
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr><th>状态</th><th>服务 / Endpoint</th><th>Revision</th><th>耗时</th><th>时间</th></tr></thead>
+        <thead><tr><th>状态</th><th>服务 / Endpoint</th><th>调用 ID</th><th>Revision</th><th>耗时</th><th>时间</th></tr></thead>
         <tbody>
           <For each={props.compact ? props.invocations.slice(0, 7) : props.invocations}>
             {(item) => (
               <tr class="is-clickable" onClick={() => props.onSelect(item)}>
                 <td><StatusBadge value={item.status} /></td>
-                <td><strong>{item.service}</strong><span class="cell-sub mono">{item.endpoint_id} · {item.transport === "GRPC" ? "gRPC" : (item.transport ?? "未知")} · {item.execution_kind ?? "LEGACY"}</span></td>
+                <td>
+                  <strong>{item.service}</strong>
+                  <span class="cell-sub mono">{item.endpoint_id} · {item.transport === "GRPC" ? "gRPC" : (item.transport ?? "未知")} · {item.execution_kind ?? "LEGACY"}</span>
+                </td>
+                <td><InvocationId id={item.id} /></td>
                 <td class="mono muted">{shortId(item.revision, 14)}</td>
                 <td class="mono">{duration(item)}</td>
                 <td class="muted">{formatDate(item.created_at)}<Show when={item.has_logs}><span class="cell-sub log-available">{item.log_bytes} B logs</span></Show></td>
@@ -740,7 +764,7 @@ const InvocationLogModal: Component<{
         <div><span>调用方式</span><strong class="mono">{props.invocation.transport === "GRPC" ? "gRPC" : (props.invocation.transport ?? "未知")}</strong></div>
         <div><span>代码与环境</span><code>{props.invocation.revision} · {props.invocation.runtime_profile}</code></div>
         <div><span>配置 {props.invocation.config_version && "V" + props.invocation.config_version}</span><code>{props.invocation.config_version_id ?? "未使用配置"}</code></div>
-        <div><span>Request ID</span><code>{props.invocation.id}</code></div>
+        <div><span>调用 ID</span><InvocationId id={props.invocation.id} /></div>
         <div><span>耗时</span><strong class="mono">{duration(props.invocation)}</strong></div>
         <div><span>输出大小</span><strong class="mono">{props.invocation.log_bytes} B</strong></div>
       </div>
@@ -772,6 +796,7 @@ const AdminConsole: Component<{
   const [tokenBusy, setTokenBusy] = createSignal(false);
   const [selectedId, setSelectedId] = createSignal<string>("");
   const [serviceDetail, setServiceDetail] = createSignal<ServiceDetail | null>(null);
+  const [runtimeOpen, setRuntimeOpen] = createSignal(false);
   const [configTarget, setConfigTarget] = createSignal<string | null>(null);
   const [configDirty, setConfigDirty] = createSignal(false);
   const leaveConfig = () => {
@@ -839,7 +864,7 @@ const AdminConsole: Component<{
     setServiceDetail(nextDetail);
     setRevisions(nextRevisions);
     setServiceInvocations(nextInvocations);
-    if (service.status === "ACTIVE") {
+    if (service.status === "ACTIVE" && nextDetail.endpoints.some(endpoint => endpoint.io_type?.includes("grpc"))) {
       try {
         const nextContract = await api.contract(service.name);
         if (service.id === selectedId()) setContract(nextContract);
@@ -905,10 +930,15 @@ const AdminConsole: Component<{
   });
   onMount(() => void load());
 
-  const selectService = (service: Service) => {
+  const selectService = (service: Service, runtime = view() === "services" && runtimeOpen()) => {
     if (!leaveConfig()) return;
-    setSelectedId(service.id);
-    setRevisions([]);
+    setRuntimeOpen(runtime);
+    if (selectedId() !== service.id) {
+      setSelectedId(service.id);
+      setContract(null);
+      setServiceInvocations([]);
+      setRevisions([]);
+    }
     setView("services");
   };
 
@@ -1029,6 +1059,7 @@ const AdminConsole: Component<{
     if (!window.confirm(`激活 ${profile.profile_ref}？所有自动跟随的服务将先做依赖校验。`)) return;
     try {
       await api.activateRuntimeVersion(profile.id);
+      setSelectedRuntimeId("");
       notify(`${profile.profile_ref} 已激活`);
       await load(true);
     } catch (error) {
@@ -1040,6 +1071,7 @@ const AdminConsole: Component<{
     if (!window.confirm(`停用 ${profile.profile_ref}？Actor 会等待现有请求结束后释放。`)) return;
     try {
       await api.retireRuntimeVersion(profile.id);
+      setSelectedRuntimeId("");
       notify(`${profile.profile_ref} 正在排空`);
       await load(true);
     } catch (error) {
@@ -1089,7 +1121,7 @@ const AdminConsole: Component<{
         <div class="brand"><span class="brand__mark">PS</span><div><strong>pyscripts</strong><span>runtime console</span></div></div>
         <nav class="side-nav" aria-label="主导航">
           <For each={navItems}>{(item) => (
-            <button classList={{ "side-nav__item": true, "is-active": view() === item.id }} onClick={() => { if (item.id !== view() && leaveConfig()) setView(item.id); }}>
+            <button classList={{ "side-nav__item": true, "is-active": view() === item.id }} onClick={() => { if (item.id !== view() && leaveConfig()) { setRuntimeOpen(false); setView(item.id); } }}>
               <Icon name={item.icon} /><span>{item.label}</span>
             </button>
           )}</For>
@@ -1132,6 +1164,11 @@ const AdminConsole: Component<{
               <article classList={{ metric: true, "metric--danger": failureCount() > 0 }}><span>失败 / 超时</span><strong>{failureCount()}</strong><small>最近 100 条调用</small></article>
             </section>
 
+            <RuntimeOverviewBar onSelect={id => {
+              const service = services().find(item => item.id === id);
+              if (service) selectService(service, true);
+              else void load(true);
+            }} />
             <section class="overview-grid">
               <article class="panel panel--services">
                 <header class="panel__header"><div><span class="eyebrow">SERVICES</span><h2>服务状态</h2></div><button class="text-button" onClick={() => setView("services")}>查看全部 <Icon name="chevron" size={15} /></button></header>
@@ -1188,7 +1225,10 @@ const AdminConsole: Component<{
                       </header>
 
                       <nav class="config-tabs" aria-label="服务详情">
-                        <button aria-pressed={configTarget() === null} onClick={leaveConfig}>概览</button>
+                        <button aria-pressed={configTarget() === null && !runtimeOpen()}
+                          onClick={() => { if (leaveConfig()) setRuntimeOpen(false); }}>概览</button>
+                        <button aria-pressed={configTarget() === null && runtimeOpen()}
+                          onClick={() => { if (leaveConfig()) setRuntimeOpen(true); }}>运行状态</button>
                         <button aria-pressed={configTarget() !== null} onClick={() => {
                           if (configTarget() === null) setConfigTarget("");
                         }}>配置 {service.active_config_version && "V" + service.active_config_version}
@@ -1197,7 +1237,10 @@ const AdminConsole: Component<{
                           </Show>
                         </button>
                       </nav>
-                      <Show when={configTarget() === null}>
+                      <Show when={configTarget() === null && runtimeOpen()}>
+                        <ServiceMonitor serviceId={service.id} />
+                      </Show>
+                      <Show when={configTarget() === null && !runtimeOpen()}>
                       <div class="detail-strip">
                         <div><span>跟踪方式</span><strong>{service.tracking_mode}{service.tracking_mode === "poll" && service.check_interval_seconds ? ` · ${service.check_interval_seconds}s` : ""}</strong></div>
                         <div><span>Git 分支</span><strong class="mono">{service.git_branch ?? "默认分支"}</strong></div>
@@ -1210,26 +1253,35 @@ const AdminConsole: Component<{
                       <section class="detail-section">
                         <header class="section-heading"><div><span class="eyebrow">ACTIVE API</span><h3>Endpoint</h3></div><span>{serviceDetail()?.endpoints.length ?? 0} 个接口</span></header>
                         <Show when={(serviceDetail()?.endpoints.length ?? 0) > 0} fallback={<EmptyState icon="activity" title="没有活动 Endpoint" detail="同步并激活包含 endpoint 的 Revision 后显示。" />}>
-                          <div class="endpoint-grid">
-                            <For each={serviceDetail()?.endpoints ?? []}>{(endpoint) => (
-                              <article class="endpoint-card">
-                                <header><div><strong>{endpoint.id}</strong><span class="mono">{endpoint.entrypoint}</span></div><StatusBadge value={endpoint.task_type.toUpperCase()} /></header>
-                                <Show when={(endpoint.io_type ?? ["rest"]).includes("rest")}>
-                                  <code>POST /v1/services/{service.name}/{endpoint.id}</code>
-                                </Show>
-                                <div class="endpoint-card__meta">
-                                  <span>参数</span>
-                                  <strong class="mono">{endpointParameters(endpoint).join(", ") || "无"}</strong>
-                                </div>
-                                <div class="endpoint-card__meta">
-                                  <span>请求超时</span>
-                                  <strong>{endpointTimeout(endpoint) ?? serviceDetail()?.invocation_timeout_seconds} 秒 · {endpointTimeout(endpoint) == null ? "全局默认" : "@hook"}</strong>
-                                </div>
-                                <Show when={endpoint.io_type?.includes("service")}><code>service("{service.name}")["{endpoint.id}"].remote_call(…)</code></Show>
-                                <Show when={endpoint.grpc}><div class="endpoint-card__meta"><span>gRPC{endpoint.grpc!.generated ? " · AUTO" : ""}</span><strong class="mono" title={`${endpoint.grpc!.service}/${endpoint.grpc!.method}`}>{grpcMethodName(endpoint.grpc!.service, endpoint.grpc!.method)}</strong></div></Show>
-                              </article>
+                          <ul class="endpoint-list">
+                            <For each={serviceDetail()?.endpoints ?? []}>{endpoint => (
+                              <li>
+                                <details>
+                                  <summary>
+                                    <strong class="mono">{endpoint.id}</strong>
+                                    <span class="endpoint-types">
+                                      <For each={endpoint.io_type ?? ["rest"] as const}>{type =>
+                                        <span class={`endpoint-type endpoint-type--${type}`}>{callTypes[type]}</span>
+                                      }</For>
+                                    </span>
+                                    <Icon name="chevron" size={15} />
+                                  </summary>
+                                  <div class="endpoint-info">
+                                    <div><span>入口</span><code>{endpoint.entrypoint}</code> · {endpoint.task_type.toUpperCase()}</div>
+                                    <div><span>参数</span><code>{endpointParameters(endpoint).join(", ") || "无"}</code></div>
+                                    <div><span>调用超时</span>{endpointTimeout(endpoint) ?? serviceDetail()?.invocation_timeout_seconds} 秒 · {endpointTimeout(endpoint) == null ? "全局默认" : "@hook 设置"}</div>
+                                    <Show when={(endpoint.io_type ?? ["rest"]).includes("rest")}>
+                                      <code>POST /v1/services/{service.name}/{endpoint.id}</code>
+                                    </Show>
+                                    <Show when={endpoint.io_type?.includes("service")}><code>service("{service.name}")["{endpoint.id}"].remote_call(…)</code></Show>
+                                    <Show when={endpoint.grpc} keyed>{grpc =>
+                                      <div><span>gRPC{grpc.generated ? " · AUTO" : ""}</span><code title={`${grpc.service}/${grpc.method}`}>{grpcMethodName(grpc.service, grpc.method)}</code></div>
+                                    }</Show>
+                                  </div>
+                                </details>
+                              </li>
                             )}</For>
-                          </div>
+                          </ul>
                         </Show>
                       </section>
 
@@ -1237,8 +1289,8 @@ const AdminConsole: Component<{
                       <section class="detail-section">
                         <header class="section-heading"><div><span class="eyebrow">REVISIONS</span><h3>发布历史</h3></div><span>{revisions().length} 个版本</span></header>
                         <Show when={revisions().length > 0} fallback={<EmptyState icon="box" title="还没有 revision" detail="同步 Git 后，平台会发现接口和配置字段。" />}>
-                          <div class="revision-list">
-                            <For each={revisions()}>{(item) => (
+                          <VersionList class="revision-list" label="发布历史分页" items={revisions()}>
+                            {item => (
                               <article class="revision-row">
                                 <div class="revision-row__timeline"><span classList={{ "timeline-dot": true, "is-active": item.status === "ACTIVE" }} /></div>
                                 <div class="revision-row__identity"><strong class="mono">{item.revision}</strong><span>{formatDate(item.created_at)}</span></div>
@@ -1255,8 +1307,8 @@ const AdminConsole: Component<{
                                   </Show>
                                 </Show>
                               </article>
-                            )}</For>
-                          </div>
+                            )}
+                          </VersionList>
                         </Show>
                       </section>
 
@@ -1308,6 +1360,7 @@ const AdminConsole: Component<{
                   )}</For>
                 </Show>
               </div>
+              <ActorPools />
               <Show
                 when={runtimeLabels().length > 0}
                 fallback={<EmptyState icon="box" title="还没有运行环境" detail="创建第一个标签；首个通过校验的版本会自动激活。" action={<button class="button button--primary button--small" onClick={() => openRuntimeModal()}>创建环境</button>} />}
@@ -1319,34 +1372,24 @@ const AdminConsole: Component<{
                         <div><span class="eyebrow">RUNTIME LABEL</span><h3><button class="runtime-label-title" type="button" disabled={label.versions.length === 0} onClick={() => setSelectedRuntimeId(latestRuntimeVersion(label.versions)?.id ?? "")} title="查看最新版本详情">{label.name}</button></h3></div>
                         <button class="button button--outline button--small" title="基于最新版本修改" onClick={() => openRuntimeModal(label)}><Icon name="plus" size={15} />新版本</button>
                       </header>
-                      <div class="runtime-version-list">
-                        <For each={label.versions}>{(profile) => (
-                          <div classList={{ "runtime-version": true, "is-active": profile.id === label.active_version_id }} onClick={() => setSelectedRuntimeId(profile.id)}>
-                            <button class="runtime-version__identity runtime-version__open" type="button" onClick={() => setSelectedRuntimeId(profile.id)} aria-label={`查看 ${profile.profile_ref} 详情`}>
-                              <strong class="mono">{profile.profile_ref}</strong>
-                              <span>{formatDate(profile.created_at)} · Python {profile.python_version}</span>
-                            </button>
-                            <div class="runtime-version__pool">
-                              <span>WORKER TYPE</span>
-                              <strong class="mono">{profile.worker_pool} · {pipSourceLabel(profile.pip_source)}</strong>
-                              <Show when={profile.pip_index_url}><small class="mono">{profile.pip_index_url}</small></Show>
-                            </div>
-                            <div class="runtime-version__deps">
-                              <span>{profile.requested_dependencies.length} locked deps</span>
-                              <small class="mono">{profile.requested_dependencies.slice(0, 2).join(" · ") || "base image only"}</small>
-                            </div>
-                            <div class="runtime-version__refs"><strong>{profile.reference_count}</strong><span>服务引用</span></div>
-                            <StatusBadge value={profile.status} />
-                            <div class="runtime-version__actions" onClick={(event) => event.stopPropagation()}>
-                              <Show when={profile.status === "READY"}><button class="button button--primary button--small" onClick={() => void activateRuntime(profile)}>激活</button></Show>
-                              <Show when={["READY", "FAILED", "RETIRING"].includes(profile.status) && profile.id !== label.active_version_id && profile.reference_count === 0}>
-                                <button class="button button--danger button--small" disabled={profile.status === "RETIRING"} onClick={() => void retireRuntime(profile)}>停用</button>
-                              </Show>
-                            </div>
-                            <Show when={profile.status === "FAILED" && profile.error}><div class="runtime-version__error">{profile.error}</div></Show>
-                          </div>
-                        )}</For>
+                      <div class="runtime-columns" aria-hidden="true">
+                        <span>版本</span><span>创建时间</span><span>Python 版本</span>
+                        <span>节点类型</span><span>锁定依赖</span><span>服务引用</span>
                       </div>
+                      <VersionList class="runtime-version-list" label={`${label.name} 环境版本分页`} items={label.versions}>
+                        {profile => (
+                          <button type="button" class="runtime-version" aria-current={profile.id === label.active_version_id}
+                            onClick={() => setSelectedRuntimeId(profile.id)}
+                            title={`查看 ${profile.profile_ref} 详情 · ${profile.status}`}>
+                            <strong class="mono" data-label="版本">v{profile.version}</strong>
+                            <time data-label="创建时间" datetime={profile.created_at}>{formatDate(profile.created_at)}</time>
+                            <span class="mono" data-label="Python 版本">{profile.python_version}</span>
+                            <span class="mono" data-label="节点类型">{profile.worker_pool}</span>
+                            <span data-label="锁定依赖">{profile.requested_dependencies.length}</span>
+                            <span data-label="服务引用">{profile.reference_count}</span>
+                          </button>
+                        )}
+                      </VersionList>
                     </article>
                   )}</For>
                 </div>
@@ -1391,7 +1434,13 @@ const AdminConsole: Component<{
         }
         void load(true);
       }} />}</Show>
-      <Show when={selectedRuntime()} keyed>{(selected) => <RuntimeProfileDetailModal label={selected.label} profile={selected.profile} onClose={() => setSelectedRuntimeId("")} onCreateVersion={() => openRuntimeModal(selected.label, selected.profile)} />}</Show>
+      <Show when={selectedRuntime()} keyed>{(selected) =>
+        <RuntimeProfileDetailModal label={selected.label} profile={selected.profile}
+          onClose={() => setSelectedRuntimeId("")}
+          onActivate={() => void activateRuntime(selected.profile)}
+          onRetire={() => void retireRuntime(selected.profile)}
+          onCreateVersion={() => openRuntimeModal(selected.label, selected.profile)} />
+      }</Show>
       <Show when={showRuntimeModal()}><RuntimeProfileModal label={runtimeModalLabel()} sourceProfile={runtimeModalSource()} workerPools={workerPools()} onClose={() => setShowRuntimeModal(false)} onCreated={(profile) => { setShowRuntimeModal(false); notify(profile.status === "FAILED" ? `${profile.profile_ref} 校验失败` : `${profile.profile_ref} 已通过校验`, profile.status === "FAILED" ? "danger" : "success"); void load(true); }} /></Show>
       <Show when={selectedInvocation()} keyed>{(invocation) => <InvocationLogModal invocation={invocation} logs={invocationLogs()} loading={invocationLogsLoading()} error={invocationLogsError()} onClose={() => setSelectedInvocation(null)} />}</Show>
       <Show when={toast()} keyed>{(item) => <div class={`toast toast--${item.tone}`}><Icon name={item.tone === "success" ? "check" : "x"} /><span>{item.message}</span></div>}</Show>

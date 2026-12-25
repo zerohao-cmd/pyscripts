@@ -150,3 +150,61 @@ async def test_full_pool_rejects_child_instead_of_waiting_for_parent(monkeypatch
             )
     finally:
         await scheduler.close("owner")
+
+
+async def test_live_snapshot_counts_concurrent_children_and_cleans_up_on_cancel(monkeypatch):
+    settings = Settings()
+    source = target("frontend", "io")
+    dest = replace(target("backend", "compute"), config_version_id=uuid.uuid4())
+    routes = router.Registry(
+        {"backend": {"run": dest}},
+        {(source.service_id, dest.service_id, "run")},
+        time.time() + 30,
+    )
+    scheduler = router.ServiceRouter(settings, "owner", routes)
+    monkeypatch.setattr(
+        router.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(current_actor=object()),
+    )
+    started = asyncio.Event()
+    wait = asyncio.Event()
+    key = router.VersionKey.of(dest)
+    root_id = uuid.uuid4()
+
+    async def execute(endpoint, request_id, params, *, dispatch=None, internal_depth=0):
+        if endpoint is source:
+            await asyncio.gather(*(
+                scheduler.call(dispatch.token, "backend", "run", (i,), {}, 0)
+                for i in range(2)
+            ))
+        else:
+            if len(scheduler.inflight[key, "run"]) == 2:
+                started.set()
+            await wait.wait()
+        return ExecutionOutcome(succeeded=True, value=0)
+
+    monkeypatch.setattr(scheduler.scheduler, "execute", execute)
+    task = asyncio.create_task(
+        scheduler.execute("owner", source, root_id, {}, False, time.time() + 15)
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        with pytest.raises(PermissionError):
+            await scheduler.monitor("wrong-owner")
+        with pytest.raises(PermissionError):
+            await scheduler.monitor_calls("wrong-owner", key, "run", 0, 2)
+        snapshot = await scheduler.monitor("owner")
+        assert snapshot["pins"] == {key: 1}
+        assert snapshot["calls"][0][:3] == (key, "run", 2)
+        first = await scheduler.monitor_calls("owner", key, "run", 0, 1)
+        second = await scheduler.monitor_calls("owner", key, "run", 1, 1)
+        assert first[0][1] == second[0][1] == root_id
+        assert first[0][0] != second[0][0]
+        await scheduler.cancel("owner", root_id)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not scheduler.inflight and not scheduler.pins
+    finally:
+        wait.set()
+        await scheduler.close("owner")

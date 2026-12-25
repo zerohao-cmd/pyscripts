@@ -11,6 +11,11 @@ import type {
   PublicService,
   Revision,
   RuntimeLabel,
+  RuntimeOverview,
+  ServiceRuntime,
+  RuntimeVersion,
+  RuntimeEndpoint,
+  LiveCall,
   RuntimeProfileInput,
   CreateRuntimeLabelInput,
   RuntimeProfileVersion,
@@ -80,6 +85,23 @@ export const api = {
   revokeApiToken: (tokenId: string) =>
     request<ApiToken>(`/admin/api-tokens/${tokenId}`, { method: "DELETE" }),
   health: () => request<{ status: string }>("/health/ready"),
+  runtimeOverview: (signal: AbortSignal) =>
+    request<RuntimeOverview>("/admin/runtime/overview", { signal }),
+  serviceRuntime: (id: string, signal: AbortSignal) =>
+    request<ServiceRuntime>(`/admin/services/${id}/runtime`, { signal }),
+  liveCalls: (id: string, version: RuntimeVersion, endpoint: RuntimeEndpoint,
+    offset: number, limit: number, signal: AbortSignal) => {
+    const params = new URLSearchParams({
+      revision_id: version.revision_id,
+      endpoint_id: endpoint.endpoint_id,
+      transport: endpoint.transport,
+      offset: String(offset),
+      limit: String(limit),
+    });
+    if (version.config_version_id) params.set("config_version_id", version.config_version_id);
+    if (version.runtime_profile_version_id) params.set("runtime_profile_version_id", version.runtime_profile_version_id);
+    return request<LiveCall[]>(`/admin/services/${id}/runtime/invocations?${params}`, { signal });
+  },
   services: () => request<Service[]>("/admin/services"),
   runtimeLabels: () => request<RuntimeLabel[]>("/admin/runtime-labels"),
   workerPools: () => request<WorkerPool[]>("/admin/worker-pools"),

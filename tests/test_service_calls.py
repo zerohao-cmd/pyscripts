@@ -299,6 +299,13 @@ def test_service_calls_end_to_end(tmp_path):
             endpoints = {e["id"]: e for e in detail["endpoints"]}
             assert "time_out" not in endpoints["run"]
             assert endpoints["limited_root"]["time_out"] == 0.05
+            catalog = client.get("/v1/catalog").json()
+            public = next(s for s in catalog if s["name"] == "frontend")
+            advertised = {e["id"]: e for e in public["endpoints"]}
+            assert advertised["run"]["timeout_seconds"] == 30
+            assert advertised["run"]["timeout_source"] == "global"
+            assert advertised["limited_root"]["timeout_seconds"] == 0.05
+            assert advertised["limited_root"]["timeout_source"] == "hook"
             assert client.post(
                 "/v1/services/frontend/limited_root", json={"value": 1}, headers=headers
             ).status_code == 504
@@ -323,6 +330,20 @@ def test_service_calls_end_to_end(tmp_path):
                         assert time.monotonic() < deadline
                         time.sleep(0.01)
                     version = configure(client, back, 10)
+                    # The downstream call has returned, but the live root can
+                    # still reuse its original binding after the config change.
+                    live = client.get(f"/admin/services/{back}/runtime").json()
+                    assert live["router_available"]
+                    current, old = live["versions"][:2]
+                    assert current["config_version_id"] == version
+                    assert current["state"] == "CURRENT"
+                    assert old["state"] == "DRAINING"
+                    assert old["cross_service"] == 0
+                    assert old["pinned_roots"] == 1
+                    assert old["config_version_id"] == calls[0]["config_version_id"]
+                    assert client.get(f"/admin/services/{front}/runtime").json()[
+                        "summary"
+                    ]["incoming"] == 1
                 finally:
                     marker.unlink(missing_ok=True)
                 assert result.result() == 24

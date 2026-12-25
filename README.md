@@ -430,6 +430,43 @@ or Hot and includes desired/ready/creating Actor counts, IO lease totals,
 recent request rate, capacity, and per-Actor state. Reading a Cold pool does
 not start an Actor.
 
+## Runtime monitoring
+
+The admin console shows platform totals on the overview, per-service activity
+under **服务 → 运行状态**, and shared IO Actor pools under **运行环境**. All
+monitoring endpoints require an administrator session.
+
+| Endpoint | Contents |
+| --- | --- |
+| `GET /admin/runtime/overview` | Per-service counts and the last Actor pool samples |
+| `GET /admin/services/{service_id}/runtime` | Version combinations, endpoint counts, timeouts and oldest outstanding calls |
+| `GET /admin/services/{service_id}/runtime/invocations` | On-demand call IDs and start times. Supports `endpoint_id`, `transport`, `offset` and `limit` (up to 100) |
+
+Ingress counts include REST and gRPC calls waiting for scheduling. Each call
+uses its original revision, configuration and runtime profile version. The
+service page keeps the previous release visible, plus any older combinations
+still in use. A root request that called another service holds one reference
+to its pinned downstream version until the root finishes, even between calls.
+Same-service nested calls share the root binding. A previous combination
+appears drained when both its in-flight calls and its pinned references reach
+zero. If the router is unavailable, missing downstream counts are unknown.
+Drain indicators are observational. Retirement and deletion keep their live checks.
+
+For the call list, `revision_id` selects an exact binding. A missing
+`config_version_id` or `runtime_profile_version_id` in that selection means
+the corresponding binding is null. Use `transport=SERVICE` with an exact
+binding and `endpoint_id` to inspect downstream calls and their root IDs.
+
+Visible pages share one on-demand snapshot per gateway for five seconds.
+Call details are fetched separately on selection. Pool samples come from the
+existing idle reaper (default 15 seconds) and can lag behind current traffic.
+An idle gateway can have no pool samples. Cached code replicas may outlive
+requests and can serve multiple Config versions. The monitor stores no
+additional history and exposes no config values, arguments or logs.
+Schema initialization adds the partial index `ix_invocations_inflight` to
+existing databases. Install it before starting the gateway if automatic
+schema initialization is disabled.
+
 ## Generated gRPC contract
 
 The script declares which transports an endpoint supports. Proto files,
@@ -503,8 +540,10 @@ or the standard generator for the target language.
 Use `@hook(io_types=[IOType.Rest, IOType.Grpc], time_out=30)` with
 `pyscripts-hook>=0.2.2` to set a request timeout in seconds for one endpoint.
 Omitting the argument inherits `PYSCRIPTS_INVOCATION_TIMEOUT_SECONDS` from
-CodeConfig (300 seconds by default). The console shows the effective timeout
-and its source. See the [Hook SDK](pyscripts_hook/README.md#request-timeout)
+CodeConfig (300 seconds by default). Each public endpoint in `GET /v1/catalog`
+includes the effective `timeout_seconds` and `timeout_source` (`hook` or `global`).
+The REST and gRPC reference pages show these values for the selected endpoint.
+See the [Hook SDK](pyscripts_hook/README.md#request-timeout)
 for nested call behavior.
 
 ## IO Actor and Compute Task scheduling
