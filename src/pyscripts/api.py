@@ -20,13 +20,14 @@ from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pyscripts import auth, config_api, monitoring, service_calls
 from pyscripts import service_config as configs
 from pyscripts.api_tokens import bearer_token, hash_api_token, issue_api_token
 from pyscripts.cluster_scheduler import ClusterScheduler as ProfilePoolScheduler
+from pyscripts.cluster_scheduler import RouterUnavailable
 from pyscripts.config import Settings, get_settings
 from pyscripts.contracts import ProtoContractPublisher
 from pyscripts.contracts.builder import ContractBuildError
@@ -169,7 +170,6 @@ def create_app(
             artifact_store=app.state.artifact_store,
             session_factory=app.state.session_factory,
         )
-        profile_scheduler.start()
         app.state.profile_scheduler = profile_scheduler
         app.state.monitor = monitoring.RuntimeMonitor(
             app.state.session_factory, profile_scheduler, app_settings
@@ -194,6 +194,9 @@ def create_app(
         )
         app.state.grpc_routes = service_calls.PlatformRoutes(profile_scheduler)
         await app.state.grpc_routes.refresh(app.state.session_factory)
+        # Seed the registry before enabling periodic Ray connection attempts.
+        # A cluster outage must not prevent the liveness endpoint from starting.
+        profile_scheduler.start()
         app.state.grpc_gateway = None
         app.state.grpc_route_refresh_task = None
 
@@ -252,7 +255,13 @@ def create_app(
 
     @app.get("/health/ready")
     async def ready(session: SessionDependency) -> dict[str, str]:
-        await session.execute(text("SELECT 1"))
+        try:
+            async with asyncio.timeout(3):
+                await session.execute(text("SELECT 1"))
+        except (SQLAlchemyError, OSError, TimeoutError) as exc:
+            raise HTTPException(503, "Database unavailable") from exc
+        if not app.state.profile_scheduler.ready():
+            raise HTTPException(503, "Ray router unavailable")
         return {"status": "ready"}
 
     def api_token_response(token: Any) -> ApiTokenResponse:
@@ -818,6 +827,8 @@ def create_app(
                 if hasattr(scheduler, "in_use") and await scheduler.in_use(service_id):
                     raise InvalidTransitionError("service is pinned by an active service call")
                 await PlatformRepository(session).delete_service(service_id)
+        except RouterUnavailable as error:
+            raise HTTPException(503, "Cannot verify service references") from error
         except NotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
         except InvalidTransitionError as error:

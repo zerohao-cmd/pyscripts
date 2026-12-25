@@ -10,8 +10,13 @@ import sc_hook
 import pyscripts
 from pyscripts.config import Settings
 
-
 _ray_init_lock = threading.Lock()
+_generation = 0
+
+
+def connection_generation() -> int:
+    """Handles from an earlier Ray client job cannot be reused after reconnect."""
+    return _generation
 
 
 def pyscripts_module_path() -> str:
@@ -31,15 +36,16 @@ def hook_module_path() -> str:
     return str(Path(module_file).resolve().parent)
 
 
-def connect_ray(settings: Settings) -> None:
+def connect_ray(settings: Settings, *, reset_generation: int | None = None) -> None:
     """Connect once and upload worker code at the Ray Client job level.
 
     Ray only accepts local ``py_modules`` paths while initializing a job. Task
     and actor runtime environments must contain remote URIs, so their
     dependency-specific environments inherit this uploaded package instead.
     """
+    global _generation
     with _ray_init_lock:
-        if ray.is_initialized():
+        if ray.is_initialized() and reset_generation != _generation:
             return
         # Ray Client can leave a disconnected session registered locally
         # after its data channel exceeds the reconnection grace period. In
@@ -47,6 +53,7 @@ def connect_ray(settings: Settings) -> None:
         # "already connected with allow_multiple=True" until shutdown clears
         # the stale client context.
         ray.shutdown()
+        _generation += 1
         ray.init(
             address=settings.ray_address,
             namespace=settings.ray_namespace,
@@ -64,7 +71,7 @@ def connect_ray(settings: Settings) -> None:
         )
 
 
-async def ensure_ray(settings: Settings) -> None:
-    if ray.is_initialized():
+async def ensure_ray(settings: Settings, *, reset_generation: int | None = None) -> None:
+    if ray.is_initialized() and reset_generation != _generation:
         return
-    await asyncio.to_thread(connect_ray, settings)
+    await asyncio.to_thread(connect_ray, settings, reset_generation=reset_generation)

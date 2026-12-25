@@ -87,26 +87,43 @@ with init_grpc_channel(sys.argv[1]) as channel:
 """
             completed = subprocess.run(
                 [sys.executable, "-c", client_code, f"127.0.0.1:{port}"],
-                env=environment, capture_output=True, text=True, timeout=15,
+                env=environment, capture_output=True, text=True, timeout=15, check=False,
             )
             assert completed.returncode == 0, completed.stderr
             application_code = """
+import asyncio
 import sys
 import ray
 from pydantic import SecretStr
+from pyscripts.cluster_scheduler import ClusterScheduler
 from pyscripts.config import Settings
-from pyscripts.ray_client import connect_ray
-try:
-    connect_ray(Settings(database_url=SecretStr('sqlite+aiosqlite:///:memory:'),
-                         ray_address=sys.argv[1]))
+
+async def check():
+    settings = Settings(database_url=SecretStr('sqlite+aiosqlite:///:memory:'),
+                        ray_address=sys.argv[1], ray_use_label_selector=False)
+    scheduler = ClusterScheduler(settings, None, None)
+    scheduler.start()
+    assert not scheduler.ready()
+    await scheduler.publish_routes([], set())
+    assert scheduler.ready()
+    first = scheduler._router
     assert any(n['Alive'] for n in ray.nodes())
     assert ray.get(ray.remote(lambda: 42).remote(), timeout=20) == 42
+    ray.shutdown()
+    assert not scheduler.ready()
+    await scheduler.publish_routes([], set())
+    assert scheduler.ready() and scheduler._router is not first
+    assert (await scheduler.monitor())['calls'] == []
+    await scheduler.close()
+
+try:
+    asyncio.run(check())
 finally:
     ray.shutdown()
 """
             completed = subprocess.run(
                 [sys.executable, "-c", application_code, f"ray://127.0.0.1:{client_port}"],
-                env=environment, capture_output=True, text=True, timeout=40,
+                env=environment, capture_output=True, text=True, timeout=65, check=False,
             )
             assert completed.returncode == 0, completed.stderr
         finally:

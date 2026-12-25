@@ -54,3 +54,15 @@ def test_connect_ray_keeps_healthy_connection(monkeypatch) -> None:
     ray_client.connect_ray(
         Settings(database_url=SecretStr("sqlite+aiosqlite:///:memory:"))
     )
+
+
+def test_reset_is_scoped_to_the_failed_session(monkeypatch) -> None:
+    calls = []
+    monkeypatch.setattr(ray_client.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(ray_client.ray, "shutdown", lambda: calls.append("shutdown"))
+    monkeypatch.setattr(ray_client.ray, "init", lambda **kwargs: calls.append("init"))
+    failed = ray_client.connection_generation()
+    ray_client.connect_ray(Settings(), reset_generation=failed)
+    ray_client.connect_ray(Settings(), reset_generation=failed)
+    assert calls == ["shutdown", "init"]
+    assert ray_client.connection_generation() != failed

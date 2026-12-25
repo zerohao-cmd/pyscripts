@@ -299,6 +299,17 @@ KubeRay 创建 token Secret `pyscripts-ray`，网关和启动检查通过 `secre
 数据库建表在应用启动时执行；凭据错误、依赖不可达会让启动/就绪检查失败，见排障章节。
 认证机制见 [KubeRay token 配置](https://docs.ray.io/en/latest/cluster/kubernetes/user-guides/kuberay-auth.html)。
 
+### 网关就绪与断线恢复
+
+在 K3s 的 `ray://` 部署中，`/health/ready` 同时检查数据库连接和当前 Ray
+任务的 Router 路由确认。首次确认前、连接中断、路由发布失败或连续 30 秒没有新确认时，
+就绪探针返回 503。探针复用定期路由刷新结果，不会执行用户脚本。它无法验证每个业务依赖或
+Worker 的剩余容量。`/health/live` 仅检查 HTTP 进程能否响应。
+
+断线后，网关会在下次路由刷新或新请求到来时重新连接，并用最新路由重建 Router。
+即使没有流量也能恢复就绪。已提交的业务请求不会自动重放。重试前请先核对调用 ID 和
+下游处理结果。使用 `auto` 或 `local` 的本地开发环境在首次调度前按需连接 Ray。
+
 ### K3s/Traefik 的 HTTPS 和 gRPC TLS
 
 K3s 默认 Traefik 可以让两个域名共用外部 `443`。
