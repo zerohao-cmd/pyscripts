@@ -10,7 +10,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
-from sc_hook._config import check_schema
+from sc_hook._config import MAX_FIELDS, check_schema, check_values
 
 from pyscripts.runtime.target import manifest_timeout
 
@@ -356,6 +356,27 @@ class CreateRevisionRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
 
+def validate_config_schema(declaration: str | None, schema: dict) -> None:
+    """Protocol 1 uses bare fields. Protocol 2 qualifies every field by its class."""
+    if not 1 <= len(schema) <= MAX_FIELDS:
+        raise ValueError(f"config must have 1 to {MAX_FIELDS} fields per service")
+    groups: dict[str, dict[str, str]] = {}
+    for key, spec in schema.items():
+        if not isinstance(spec, dict) or set(spec) != {"type"}:
+            raise ValueError("invalid config field declaration")
+        if declaration is not None:
+            owner, name = declaration, key
+        else:
+            owner, _, name = key.rpartition(".")
+        if not ENTRYPOINT.fullmatch(owner):
+            raise ValueError("config must be a module-level class")
+        groups.setdefault(owner, {})[name] = spec["type"]
+    if declaration is None and len(groups) < 2:
+        raise ValueError("qualified config fields require multiple classes")
+    for group in groups.values():
+        check_schema(group)
+
+
 class RevisionInterfaceSpec(BaseModel):
     endpoints: list[EndpointSpec] = Field(min_length=1)
     grpc_contract: GrpcContractSpec | None = None
@@ -414,13 +435,11 @@ class RevisionInterfaceSpec(BaseModel):
     @model_validator(mode="after")
     def require_contract_for_grpc(self) -> RevisionInterfaceSpec:
         if self.config_class is not None or self.config_schema:
-            if not self.config_class or not ENTRYPOINT.fullmatch(self.config_class):
-                raise ValueError("config must be a module-level class")
-            if any(set(item) != {"type"} for item in self.config_schema.values()):
-                raise ValueError("invalid config field declaration")
-            check_schema(
-                {key: item["type"] for key, item in self.config_schema.items()}
-            )
+            validate_config_schema(self.config_class, self.config_schema)
+            # Reject declarations that cannot fit even the smallest production
+            # snapshot. Use the same canonical encoder as the save endpoint.
+            kinds = {key: spec["type"] for key, spec in self.config_schema.items()}
+            check_values(kinds, {key: 0 if kind == "int" else "" for key, kind in kinds.items()})
         legacy_grpc = [endpoint for endpoint in self.endpoints if endpoint.grpc]
         generated_grpc = [
             endpoint
@@ -693,6 +712,7 @@ class RevisionResponse(BaseModel):
 
 
 class RevisionDetailResponse(RevisionResponse):
+    incompatible_sdk_constraint: str | None = None
     artifact_uri: str
     artifact_digest: str
     endpoints: list[dict[str, Any]]

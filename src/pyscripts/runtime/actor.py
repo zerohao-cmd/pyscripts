@@ -35,6 +35,7 @@ class ActorRemoteCallBackend:
         context: dict[str, Any],
         config_snapshot: ConfigSnapshot | None = None,
         dispatch: ServiceDispatch | None = None,
+        version_ids: tuple[str, str] | None = None,
         artifact_uri: str,
         artifact_digest: str,
         endpoint_manifest: list[dict[str, Any]],
@@ -57,6 +58,7 @@ class ActorRemoteCallBackend:
         self.context = context
         self.config_snapshot = config_snapshot
         self.dispatch = dispatch
+        self.version_ids = version_ids
         self.artifact_uri = artifact_uri
         self.artifact_digest = artifact_digest
         self.endpoint_manifest = endpoint_manifest
@@ -147,6 +149,7 @@ class ActorRemoteCallBackend:
                 capture=True,
                 remote_call_backend=child_backend,
                 config_snapshot=self.config_snapshot,
+                version_ids=self.version_ids,
             )
         else:
             async with self.slots:
@@ -177,6 +180,7 @@ class ActorRemoteCallBackend:
                     endpoint_id=definition.id,
                     context=child_context,
                     config_snapshot=self.config_snapshot,
+                    version_ids=self.version_ids,
                     payload=payload,
                     artifact_uri=self.artifact_uri,
                     artifact_digest=self.artifact_digest,
@@ -212,6 +216,7 @@ class ActorRemoteCallBackend:
             revision=self.revision,
             context=context,
             config_snapshot=self.config_snapshot,
+            version_ids=self.version_ids,
             dispatch=self.dispatch,
             artifact_uri=self.artifact_uri,
             artifact_digest=self.artifact_digest,
@@ -296,6 +301,7 @@ class UnifiedActor:
         endpoint_manifest: list[dict[str, Any]],
         config_snapshot: ConfigSnapshot | None = None,
         dispatch: ServiceDispatch | None = None,
+        version_ids: tuple[str, str] | None = None,
     ) -> Any:
         lease = await self.admission.start(lease_id)
         task = asyncio.current_task()
@@ -322,6 +328,7 @@ class UnifiedActor:
                 context=dict(context),
                 dispatch=dispatch,
                 config_snapshot=config_snapshot,
+                version_ids=version_ids,
                 artifact_uri=artifact_uri,
                 artifact_digest=artifact_digest,
                 endpoint_manifest=endpoint_manifest,
@@ -347,6 +354,7 @@ class UnifiedActor:
                 capture=True,
                 remote_call_backend=backend,
                 config_snapshot=config_snapshot,
+                version_ids=version_ids,
             )
         finally:
             self._executions.pop(lease_id, None)
@@ -363,6 +371,7 @@ class UnifiedActor:
         endpoint_manifest: list[dict[str, Any]],
         config_snapshot: ConfigSnapshot | None = None,
         dispatch: ServiceDispatch | None = None,
+        version_ids: tuple[str, str] | None = None,
     ) -> Any:
         lease = await self.admission.start(lease_id)
         task = asyncio.current_task()
@@ -389,6 +398,7 @@ class UnifiedActor:
                 context=dict(context),
                 dispatch=dispatch,
                 config_snapshot=config_snapshot,
+                version_ids=version_ids,
                 artifact_uri=artifact_uri,
                 artifact_digest=artifact_digest,
                 endpoint_manifest=endpoint_manifest,
@@ -414,6 +424,7 @@ class UnifiedActor:
                 capture=True,
                 remote_call_backend=backend,
                 config_snapshot=config_snapshot,
+                version_ids=version_ids,
             )
         finally:
             self._executions.pop(lease_id, None)
@@ -436,8 +447,13 @@ class UnifiedActor:
     async def drain_actor(self) -> None:
         await self.admission.drain_actor()
 
-    async def drain(self, service: str, revision: str) -> bool:
-        return await self.runtime.drain(service, revision)
+    async def drain(
+        self, service: str, revision: str, *,
+        version_ids: tuple[str, str] | None = None, artifact_digest: str | None = None,
+    ) -> bool:
+        return await self.runtime.drain(
+            service, revision, version_ids=version_ids, artifact_digest=artifact_digest
+        )
 
     async def status(self) -> dict[str, Any]:
         admission = await self.admission.status()

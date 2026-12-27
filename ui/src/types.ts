@@ -69,6 +69,7 @@ export interface EndpointInvocationPolicy {
 }
 
 export interface Revision {
+  incompatible_sdk_constraint?: string | null;
   config_status: ConfigStatus;
   missing_fields: string[];
   can_activate: boolean;
@@ -266,6 +267,7 @@ export interface ConfigForm {
   config_status: ConfigStatus;
   fields: ConfigField[];
   removed_fields: string[];
+  removed_classes: string[];
   missing_fields: string[];
   initial_values: ConfigValues;
 }
@@ -292,11 +294,13 @@ export interface ConfigVersion extends HistoryItem {
   active: boolean;
 }
 export interface ConfigDetail extends ConfigVersion {
+  config_class: string | null;
   compatible: boolean;
   values: ConfigValues;
   changed_fields: string[];
 }
 export interface Release extends HistoryItem {
+  removed_classes: string[];
   revision: string;
   runtime_profile: string;
   config_version_id: string | null;

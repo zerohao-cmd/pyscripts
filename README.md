@@ -27,6 +27,9 @@ into the same actor while retaining isolated Python module namespaces.
 
 Declare a service's runtime fields with [`@config`](./pyscripts_hook/README.md#service-configuration).
 After the first sync, open **服务 → 配置** and provide the production values.
+With SDK 0.2.3, multiple configuration classes share one service version. The
+console groups fields by class and module, so names can repeat across groups.
+Existing single-class versions remain valid without a data migration.
 Each service uses one immutable configuration per REST or gRPC invocation.
 Same-service calls inherit it. The first call to each downstream service pins
 that service’s own code, runtime and configuration for the request. Use `pyscripts-db --init` before upgrading the gateway and review

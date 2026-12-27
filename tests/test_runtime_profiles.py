@@ -506,3 +506,31 @@ def test_runtime_profile_lifecycle_and_service_binding(tmp_path: Path) -> None:
             f"/admin/services/{second_service['id']}/revisions"
         ).json()
         assert second_revisions[0]["runtime_profile"] == "data-default@v2"
+
+
+def test_sdk_compatibility_is_limited_to_existing_supported_features():
+    record = SimpleNamespace(version=SimpleNamespace(
+        profile_ref="test@v1", python_version="3.12", resolved_dependencies={"sample": "1"}
+    ))
+
+    def validate(manifest, *dependencies):
+        validate_project_compatibility(
+            record, requires_python=">=3.12", dependencies=list(dependencies),
+            published_manifest=manifest,
+        )
+
+    pin = "pyscripts-hook==0.2.2"
+    known = {"sdk_version": "0.2.2", "required_capabilities": ["hook", "config"]}
+    validate(known, pin)
+    validate({"endpoints": [{"time_out": 5}]}, pin)
+    for manifest, deps in [
+        (None, [pin]),
+        (known, [pin, "sample>=2"]),
+        (known, ["pyscripts-hook==0.2.1"]),
+        ({}, ["pyscripts-hook>=99"]),
+        ({"config_schema": {"db:A.n": {}, "cache:B.n": {}}}, [pin]),
+        ({"endpoints": [{"time_out": 5}]}, ["pyscripts-hook==0.2.0"]),
+        ({"required_capabilities": ["future_feature"]}, ["pyscripts-hook>=0.2"]),
+    ]:
+        with pytest.raises(RuntimeProfileCompatibilityError):
+            validate(manifest, *deps)

@@ -717,7 +717,19 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .config-empty { display: flex; align-items: center; gap: 5px; }
 .config-empty input { accent-color: var(--mint); }
 .config-preview { padding: 8px 16px; background: var(--surface-soft); border-radius: 10px; }
-.config-preview pre { max-height: 320px; overflow: auto; white-space: pre-wrap; }
+.config-panel .config-summary { margin-top: 6px; color: var(--text); }
+.config-group { margin: 16px 0; border: 1px solid var(--border); border-radius: 10px; }
+.config-group-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.config-group > .config-group-title { background: var(--surface-soft); padding: 11px 16px; border-radius: 9px 9px 0 0; }
+.config-group-title strong { color: var(--mint); font-size: 14px; }
+.config-group-title code { color: var(--muted); font-size: 12px; }
+.config-group-title small { margin-left: auto; font-variant-numeric: tabular-nums; }
+.config-group .config-field { margin: 0 16px; }
+.config-group .config-field:last-child { border-bottom: 0; }
+.config-version-group { padding: 10px 0; }
+.config-version-group + .config-version-group { border-top: 1px solid var(--border-strong); }
+.config-version-value { display: grid; grid-template-columns: 1fr 2fr; gap: 12px; padding: 4px 0; }
+.config-version-value code { min-width: 0; white-space: pre-wrap; }
 @media (max-width: 620px) {
   .config-field { grid-template-columns: 1fr; gap: 8px; }
   .config-panel .section-heading { align-items: start; flex-direction: column; gap: 6px; }

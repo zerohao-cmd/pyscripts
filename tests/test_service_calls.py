@@ -73,7 +73,8 @@ from sc_hook import IOType, Int64, hook, service, ServiceCallError, config
 def configure(client, service_id, count):
     url = f"/admin/services/{service_id}/config"
     form = client.get(url).json()
-    result = client.post(url + "/versions", json=save(form, count=count))
+    values = {"handlers:Settings.count": count + 1, "handlers:Offset.count": 1}
+    result = client.post(url + "/versions", json=save(form, **values))
     assert result.is_success, result.text
     return client.get(url).json()["active_config_version_id"]
 
@@ -165,10 +166,16 @@ class Settings:
 
 settings = Settings()
 
+@config
+class Offset:
+    count: int
+
+offset = Offset()
+
 @hook(io_types=[IOType.Service])
 async def calc(value: Int64, *, extra: Int64 = 0) -> Int64:
     print("backend io")
-    return await service("math-core").sub.remote_call(value + settings.count + extra, offset=2)
+    return await service("math-core").sub.remote_call(value + settings.count - offset.count + extra, offset=2)
 
 @hook(io_types=[IOType.Inner])
 async def hidden(value: Int64) -> Int64:

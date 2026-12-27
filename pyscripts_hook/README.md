@@ -41,8 +41,8 @@ Direct Python calls keep their usual local behavior.
 
 ## Service configuration
 
-Version 0.2 adds `@config`. Use one plain class per service and declare each
-field as `str` or `int`. Create an instance at import time and read fields only
+Declare `str` or `int` fields on plain module-level classes decorated with
+`@config`. Create instances at import time and read fields only
 while a Hook runs. Read-only instances follow the invocation across nested calls.
 
 ```python
@@ -81,6 +81,56 @@ Test scopes are disabled during platform discovery, module loading and execution
 Production values are required in the service console. Keep secrets out of both
 the defaults and the console. If configuration lives in a separate module,
 import it at module scope or include it in `[tool.pyscript].modules`.
+
+### Multiple configuration classes
+
+With `pyscripts-hook>=0.2.3,<0.3`, declare multiple classes in one service.
+The console groups fields by module and class. A single save or rollback covers
+all groups. Every invocation reads one immutable version across all classes.
+
+```python
+from sc_hook import Bool, Int32, IOType, config, hook
+
+
+@config
+class DatabaseConfig:
+    host: str = "localhost"
+    port: int = 5432
+
+
+@config
+class CacheConfig:
+    host: str = "localhost"
+    port: int = 6379
+
+
+db = DatabaseConfig()
+cache = CacheConfig()
+
+
+@hook(io_types=[IOType.Rest])
+def uses_port(port: Int32) -> Bool:
+    return port in (db.port, cache.port)
+```
+
+Combine test scopes to supply independent local values.
+
+```python
+from sc_hook.testing import use_test_config
+
+with use_test_config(DatabaseConfig, host="db"), use_test_config(CacheConfig, host="cache"):
+    assert db.host == "db" and cache.host == "cache"
+    assert uses_port(5432) and uses_port(6379)
+```
+
+All classes together may declare up to 100 fields and store 64 KiB of JSON.
+When adding a second class, keep the first class's module, class name and field
+types to reuse its current production values. Fill in the new fields before
+activating the revision. Existing single-class services keep their flat keys.
+Removing a whole class or changing its module or class name pauses activation
+for confirmation. If a class disappears unexpectedly, check top-level imports
+and `[tool.pyscript].modules`. Configuration-only rollback requires matching
+module names, classes, fields and types.
 
 ## `remote_call`
 

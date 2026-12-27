@@ -99,3 +99,44 @@ async def test_concurrent_and_detached_contexts():
     assert "private-value" not in repr(
         ConfigSnapshot("id", "module:Settings", (("key", "private-value"),))
     )
+
+
+def test_distinct_classes_can_share_a_field_and_test_scope():
+    @config
+    class Cache:
+        count: int = 2
+
+    settings, cache = Settings(), Cache()
+    with use_test_config(Settings, count=1):
+        with use_test_config(Cache):
+            assert (settings.count, cache.count) == (1, 2)
+            with use_test_config(Settings, count=3):
+                assert (settings.count, cache.count) == (3, 2)
+        assert settings.count == 1
+        with pytest.raises(ConfigContextError):
+            _ = cache.count
+
+
+@pytest.mark.asyncio
+async def test_multi_snapshot_isolation():
+    from sc_hook._config import CONFIG_PROTOCOL
+
+    left = config(type("Settings", (), {"__module__": "rev.db", "__annotations__": {"n": int}}))()
+    right = config(type("Settings", (), {"__module__": "rev.cache", "__annotations__": {"n": int}}))()
+
+    async def read():
+        await asyncio.sleep(0)
+        return left.n, right.n
+
+    async def run(n):
+        snapshot = ConfigSnapshot(
+            str(n), None, (("db:Settings.n", n), ("cache:Settings.n", -n)), CONFIG_PROTOCOL
+        )
+        with execution_config(snapshot, "rev"):
+            with pytest.raises(ConfigContextError), use_test_config(Settings):
+                pass
+            return await read()
+
+    assert await asyncio.gather(run(4), run(8)) == [(4, -4), (8, -8)]
+    with pytest.raises(ConfigContextError):
+        await read()

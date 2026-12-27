@@ -89,6 +89,13 @@ class VersionDrainingError(RuntimeError):
     pass
 
 
+def _normalized_digest(value: str) -> str:
+    digest = value.removeprefix("sha256:").lower()
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise RuntimeLoadError("artifact digest must be a SHA-256 hex digest")
+    return digest
+
+
 class ArtifactArchiveCache:
     """Node-local, content-addressed archive cache shared by worker processes."""
 
@@ -97,11 +104,7 @@ class ArtifactArchiveCache:
         self.root.mkdir(parents=True, exist_ok=True)
 
     def obtain(self, artifact_uri: str, expected_digest: str) -> Path:
-        digest = expected_digest.removeprefix("sha256:").lower()
-        if len(digest) != 64 or any(
-            character not in "0123456789abcdef" for character in digest
-        ):
-            raise RuntimeLoadError("artifact digest must be a SHA-256 hex digest")
+        digest = _normalized_digest(expected_digest)
         archive_path = self.root / f"{digest}.zip"
         lock_path = self.root / f"{digest}.lock"
         with lock_path.open("a+b") as lock:
@@ -202,8 +205,13 @@ class EndpointDefinition:
         )
 
 
+# Immutable service and revision IDs plus the complete artifact digest.
+type RuntimeKey = tuple[str, str, str]
+
+
 @dataclass(slots=True)
 class LoadedVersion:
+    key: RuntimeKey
     service: str
     revision: str
     module_prefix: str
@@ -262,8 +270,9 @@ class VersionedRuntime:
         self.invocation_log_max_bytes = invocation_log_max_bytes
         self.invocation_log_chunk_bytes = invocation_log_chunk_bytes
         self.capture_stderr = capture_stderr
-        self._versions: dict[tuple[str, str], LoadedVersion] = {}
-        self._load_tasks: dict[tuple[str, str], asyncio.Task[LoadedVersion]] = {}
+        self._namespace = uuid.uuid4().hex
+        self._versions: dict[RuntimeKey, LoadedVersion] = {}
+        self._load_tasks: dict[RuntimeKey, asyncio.Task[LoadedVersion]] = {}
         self._registry_lock = asyncio.Lock()
         self._io_executor = ThreadPoolExecutor(max_workers=max_io)
         self._compute_executor = ThreadPoolExecutor(max_workers=1)
@@ -275,8 +284,12 @@ class VersionedRuntime:
         artifact_uri: str,
         artifact_digest: str,
         endpoints: list[EndpointDefinition],
+        *,
+        version_ids: tuple[str, str] | None = None,
     ) -> LoadedVersion:
-        key = (service, revision)
+        # Direct local callers may lack database IDs. Even then two distinct
+        # artifacts must never share a load task or a live module.
+        key = (*(version_ids or (service, revision)), _normalized_digest(artifact_digest))
         async with self._registry_lock:
             existing = self._versions.get(key)
             if existing is not None:
@@ -284,13 +297,7 @@ class VersionedRuntime:
             task = self._load_tasks.get(key)
             if task is None:
                 task = asyncio.create_task(
-                    self._load_and_register(
-                        service,
-                        revision,
-                        artifact_uri,
-                        artifact_digest,
-                        endpoints,
-                    )
+                    self._load_and_register(key, service, revision, artifact_uri, endpoints)
                 )
                 self._load_tasks[key] = task
                 # Observe errors even if all request waiters were cancelled.
@@ -303,16 +310,15 @@ class VersionedRuntime:
 
     async def _load_and_register(
         self,
+        key: RuntimeKey,
         service: str,
         revision: str,
         artifact_uri: str,
-        artifact_digest: str,
         endpoints: list[EndpointDefinition],
     ) -> LoadedVersion:
-        key = (service, revision)
         try:
             loaded = await asyncio.to_thread(
-                self._load_version, service, revision, artifact_uri, artifact_digest, endpoints,
+                self._load_version, key, service, revision, artifact_uri, endpoints,
             )
             async with self._registry_lock:
                 self._versions[key] = loaded
@@ -325,16 +331,15 @@ class VersionedRuntime:
     @execution_config(None, "")
     def _load_version(
         self,
+        key: RuntimeKey,
         service: str,
         revision: str,
         artifact_uri: str,
-        artifact_digest: str,
         endpoints: list[EndpointDefinition],
     ) -> LoadedVersion:
-        service_token = _safe_token(service)
-        revision_token = _safe_token(revision)
-        version_root = self.cache_root / service_token / revision_token
-        normalized_digest = artifact_digest.removeprefix("sha256:").lower()
+        service_token, revision_token = _safe_token(key[0]), _safe_token(key[1])
+        normalized_digest = key[2]
+        version_root = self.cache_root / service_token / revision_token / normalized_digest
         digest_marker = version_root / ".pyscripts-artifact.sha256"
         reusable = (
             self.retain_extracted_on_unload
@@ -344,7 +349,7 @@ class VersionedRuntime:
         )
 
         if not reusable:
-            archive_path = self._obtain_artifact(artifact_uri, artifact_digest)
+            archive_path = self._obtain_artifact(artifact_uri, normalized_digest)
             if version_root.exists():
                 shutil.rmtree(version_root)
             version_root.parent.mkdir(parents=True, exist_ok=True)
@@ -366,8 +371,9 @@ class VersionedRuntime:
                 raise
 
         root_namespace = "_pyscripts_runtime"
-        service_namespace = f"{root_namespace}.s_{service_token}"
-        module_prefix = f"{service_namespace}.r_{revision_token}"
+        # sys.modules is process-wide, even across independent local runtimes.
+        service_namespace = f"{root_namespace}.s_{self._namespace}_{service_token}"
+        module_prefix = f"{service_namespace}.r_{revision_token}_{normalized_digest}"
         _create_namespace(root_namespace)
         _create_namespace(service_namespace)
         _create_namespace(module_prefix, version_root)
@@ -415,6 +421,7 @@ class VersionedRuntime:
             _artifact_import_scope.reset(scope_token)
 
         return LoadedVersion(
+            key=key,
             service=service,
             revision=revision,
             module_prefix=module_prefix,
@@ -442,6 +449,7 @@ class VersionedRuntime:
         capture: bool = False,
         remote_call_backend: RemoteCallBackend | None = None,
         config_snapshot: ConfigSnapshot | None = None,
+        version_ids: tuple[str, str] | None = None,
     ) -> Any:
         loaded = await self.ensure_loaded(
             service,
@@ -449,6 +457,7 @@ class VersionedRuntime:
             artifact_uri,
             artifact_digest,
             endpoints,
+            version_ids=version_ids,
         )
         async with loaded.lock:
             if loaded.state != "READY":
@@ -492,6 +501,7 @@ class VersionedRuntime:
         capture: bool = False,
         remote_call_backend: RemoteCallBackend | None = None,
         config_snapshot: ConfigSnapshot | None = None,
+        version_ids: tuple[str, str] | None = None,
     ) -> bytes | ExecutionOutcome:
         loaded = await self.ensure_loaded(
             service,
@@ -499,6 +509,7 @@ class VersionedRuntime:
             artifact_uri,
             artifact_digest,
             endpoints,
+            version_ids=version_ids,
         )
         endpoint = next((item for item in endpoints if item.id == endpoint_id), None)
         if endpoint is None or endpoint.grpc is None:
@@ -661,33 +672,52 @@ class VersionedRuntime:
             loaded.inflight -= 1
             should_unload = loaded.state == "DRAINING" and loaded.inflight == 0
         if should_unload:
-            await self._unload(loaded.service, loaded.revision)
+            await self._unload(loaded)
 
-    async def drain(self, service: str, revision: str) -> bool:
-        key = (service, revision)
+    async def drain(
+        self,
+        service: str,
+        revision: str,
+        *,
+        version_ids: tuple[str, str] | None = None,
+        artifact_digest: str | None = None,
+    ) -> bool:
+        digest = _normalized_digest(artifact_digest) if artifact_digest is not None else None
+        identity = version_ids or (service, revision)
         async with self._registry_lock:
-            loaded = self._versions.get(key)
-        if loaded is None:
-            return True
-        async with loaded.lock:
-            loaded.state = "DRAINING"
-            can_unload = loaded.inflight == 0
-        if can_unload:
-            await self._unload(service, revision)
-        return can_unload
+            matches = [
+                loaded for key, loaded in self._versions.items()
+                if key[:2] == identity and (digest is None or key[2] == digest)
+            ]
+        drained = True
+        for loaded in matches:
+            async with loaded.lock:
+                loaded.state = "DRAINING"
+                can_unload = loaded.inflight == 0
+            if can_unload:
+                await self._unload(loaded)
+            else:
+                drained = False
+        return drained
 
-    async def _unload(self, service: str, revision: str) -> None:
-        key = (service, revision)
+    async def _unload(self, loaded: LoadedVersion) -> None:
         async with self._registry_lock:
-            loaded = self._versions.pop(key, None)
-        if loaded is None:
-            return
-        loaded.runners.clear()
-        loaded.grpc_codecs.clear()
-        loaded.descriptor_pool = None
-        self._remove_modules(loaded.module_prefix)
-        if not self.retain_extracted_on_unload:
-            await asyncio.to_thread(shutil.rmtree, loaded.root, True)
+            if self._versions.get(loaded.key) is not loaded:
+                return
+            del self._versions[loaded.key]
+            loaded.runners.clear()
+            loaded.grpc_codecs.clear()
+            loaded.descriptor_pool = None
+            self._remove_modules(loaded.module_prefix)
+            if self.retain_extracted_on_unload:
+                return
+            # Detach the exact directory before a concurrent reload can reuse it.
+            retired = loaded.root.with_name(f".retired-{uuid.uuid4().hex}")
+            try:
+                loaded.root.rename(retired)
+            except FileNotFoundError:
+                return
+        await asyncio.to_thread(shutil.rmtree, retired, True)
 
     @staticmethod
     def _remove_modules(prefix: str) -> None:

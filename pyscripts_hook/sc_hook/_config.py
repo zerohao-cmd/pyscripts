@@ -11,9 +11,12 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
-SDK_VERSION = "0.2.2"
-CAPABILITIES = frozenset({"hook", "remote_call", "config", "service_call", "endpoint_timeout"})
-CONFIG_PROTOCOL = 1
+SDK_VERSION = "0.2.3"
+CAPABILITIES = frozenset(
+    {"hook", "remote_call", "config", "multi_config", "service_call", "endpoint_timeout"}
+)
+SINGLE_CONFIG_PROTOCOL = 1
+CONFIG_PROTOCOL = 2
 MAX_FIELDS = 100
 MAX_NAME = 128
 MAX_STRING = 4096
@@ -75,15 +78,14 @@ def check_values(
 @dataclass(frozen=True, slots=True)
 class ConfigSnapshot:
     version_id: str
-    declaration: str
+    declaration: str | None
     entries: tuple[tuple[str, str | int], ...] = field(repr=False)
-    protocol: int = CONFIG_PROTOCOL
+    protocol: int = SINGLE_CONFIG_PROTOCOL
 
 
 @dataclass(slots=True)
 class _Scope:
-    name: str
-    values: Mapping[str, str | int] = field(repr=False)
+    values: Mapping[tuple[str, str], str | int] = field(repr=False)
     platform: bool = True
     active: bool = True
 
@@ -110,7 +112,7 @@ def collect_configs() -> Iterator[list[type]]:
     classes: list[type] = []
     token = _collector.set(classes)
     try:
-        with _bind(_Scope("", {})):
+        with _bind(_Scope({})):
             yield classes
     finally:
         _collector.reset(token)
@@ -120,15 +122,20 @@ def collect_configs() -> Iterator[list[type]]:
 def execution_config(
     snapshot: ConfigSnapshot | None, module_prefix: str
 ) -> Iterator[None]:
-    if snapshot is None:
-        scope = _Scope("", {})
-    else:
-        if snapshot.protocol != CONFIG_PROTOCOL:
+    values = {}
+    if snapshot is not None:
+        if snapshot.protocol == SINGLE_CONFIG_PROTOCOL and snapshot.declaration:
+            name = f"{module_prefix}.{snapshot.declaration}"
+            values = {(name, key): val for key, val in snapshot.entries}
+        elif snapshot.protocol == CONFIG_PROTOCOL and snapshot.declaration is None:
+            for key, val in snapshot.entries:
+                declaration, _, field_name = key.rpartition(".")
+                if ":" not in declaration or not field_name.isidentifier():
+                    raise ConfigContextError("invalid qualified config field")
+                values[f"{module_prefix}.{declaration}", field_name] = val
+        else:
             raise ConfigContextError("unsupported config protocol")
-        scope = _Scope(
-            f"{module_prefix}.{snapshot.declaration}",
-            MappingProxyType(dict(snapshot.entries)),
-        )
+    scope = _Scope(MappingProxyType(values))
     with _bind(scope):
         yield
 
@@ -149,18 +156,18 @@ class _Field:
 
     def __get__(self, obj: Any, cls: type) -> str | int:
         scope = _current.get()
+        field = (_name(cls), self.key)
         if (
             obj is None
             or scope is None
             or not scope.active
-            or scope.name != _name(cls)
-            or self.key not in scope.values
+            or field not in scope.values
         ):
             raise ConfigContextError(
                 f"{_name(cls)}.{self.key} is unbound. Read an instance inside a Hook "
                 "or use sc_hook.testing.use_test_config in local tests."
             )
-        return scope.values[self.key]
+        return scope.values[field]
 
 
 def _readonly(*args: Any, **kwargs: Any) -> None:

@@ -74,6 +74,7 @@ def run_compute_task(
     artifact_digest: str,
     endpoint_manifest: list[dict[str, Any]],
     config_snapshot: ConfigSnapshot | None = None,
+    version_ids: tuple[str, str] | None = None,
     include_metadata: bool = False,
     capture: bool = False,
     invocation_log_max_bytes: int = 64 * 1024,
@@ -105,6 +106,7 @@ def run_compute_task(
                 endpoints=endpoints,
                 capture=capture,
                 config_snapshot=config_snapshot,
+                version_ids=version_ids,
             )
         else:
             if not isinstance(payload, dict):
@@ -120,6 +122,7 @@ def run_compute_task(
                 endpoints=endpoints,
                 capture=capture,
                 config_snapshot=config_snapshot,
+                version_ids=version_ids,
             )
         value = loop.run_until_complete(operation)
         if include_metadata:
@@ -127,7 +130,11 @@ def run_compute_task(
             return ComputeTaskResult(value=value, node_id=node_id)
         return value
     finally:
-        loop.run_until_complete(runtime.drain(service, revision))
+        loop.run_until_complete(
+            runtime.drain(
+                service, revision, version_ids=version_ids, artifact_digest=artifact_digest
+            )
+        )
 
 
 ComputeTask = ray.remote(max_retries=0)(run_compute_task)

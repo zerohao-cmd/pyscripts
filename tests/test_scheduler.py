@@ -82,7 +82,8 @@ async def test_scheduler_awaits_per_lease_cancellation(transport, monkeypatch):
     entered = asyncio.Event()
     cancellations = []
 
-    async def run_execution(*args):
+    async def run_execution(*args, version_ids):
+        assert version_ids == (str(target.service_id), str(target.revision_id))
         entered.set()
         await asyncio.Event().wait()
 
@@ -99,10 +100,11 @@ async def test_scheduler_awaits_per_lease_cancellation(transport, monkeypatch):
         return LeaseAssignment(Actor(), "lease")
 
     monkeypatch.setattr(scheduler, "reserve", reserve)
+    target = io_target()
     if transport == "rest":
-        task = asyncio.create_task(scheduler.execute(io_target(), uuid.uuid4(), {}))
+        task = asyncio.create_task(scheduler.execute(target, uuid.uuid4(), {}))
     else:
-        task = asyncio.create_task(scheduler.execute_grpc(io_target(), uuid.uuid4(), b""))
+        task = asyncio.create_task(scheduler.execute_grpc(target, uuid.uuid4(), b""))
     await asyncio.wait_for(entered.wait(), 1)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -233,8 +235,11 @@ def test_io_promotes_warm_actor_at_target_concurrency() -> None:
 
 def test_actor_name_uses_current_wire_protocol() -> None:
     assert ProfilePoolScheduler._actor_name("test@v2", 3).startswith(
-        "pyscripts-runtime-v12-"
+        "pyscripts-runtime-v14-"
     )
+    previous = ProfilePoolScheduler._legacy_actor_names("test@v2", 3)
+    assert any(name.startswith("pyscripts-runtime-v13-") for name in previous)
+    assert any(name.startswith("pyscripts-runtime-v12-") for name in previous)
 
 
 async def test_actor_recovery_is_owned_by_scheduler(monkeypatch) -> None:
@@ -684,6 +689,7 @@ async def test_compute_is_submitted_as_ray_task_not_actor(monkeypatch) -> None:
     assert FakeComputeTask.call_value is not None
     assert FakeComputeTask.call_value["environment_digest"] == "environment-v1"
     assert FakeComputeTask.call_value["include_metadata"] is True
+    assert FakeComputeTask.call_value["version_ids"] == (str(target.service_id), str(target.revision_id))
 
 
 async def test_compute_reuses_warm_profile_node_with_pool_fallback(monkeypatch) -> None:

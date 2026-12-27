@@ -214,8 +214,9 @@ def test_cancel_io_cascades_to_compute(ray_runtime, tmp_path):
     ray.kill(actor)
 
 
-def test_concurrent_configs_follow_io_and_compute_children(ray_runtime, tmp_path):
-    from sc_hook._config import ConfigSnapshot
+@pytest.mark.parametrize("multi", [False, True])
+def test_concurrent_configs_follow_io_and_compute_children(ray_runtime, tmp_path, multi):
+    from sc_hook._config import CONFIG_PROTOCOL, ConfigSnapshot
 
     artifact = tmp_path / "configured.zip"
     with zipfile.ZipFile(artifact, "w") as archive:
@@ -230,10 +231,17 @@ class Settings:
     n: int = 999
 
 settings = Settings()
+""" + ("""
+@config
+class Offset:
+    n: int
+
+offset = Offset()
+""" if multi else "offset = settings") + """
 
 @hook(io_types=[IOType.Inner])
 def compute(value: Int32) -> Int32:
-    return value + settings.n
+    return value + offset.n
 
 @hook(io_types=[IOType.Inner])
 async def child(value: Int32) -> Int32:
@@ -261,6 +269,14 @@ async def run(value: Int32) -> Int32:
     for n in [1, 7, -2]:
         lease = ray.get(actor.try_reserve.remote(str(n), "io", "configured", "r1"))
         assert lease
+        snapshot = (
+            ConfigSnapshot(
+                str(n), None,
+                (("pipeline:Settings.n", n), ("pipeline:Offset.n", n * 2)),
+                CONFIG_PROTOCOL,
+            )
+            if multi else ConfigSnapshot(str(n), "pipeline:Settings", (("n", n),))
+        )
         pending.append(
             actor.execute.remote(
                 lease,
@@ -270,10 +286,8 @@ async def run(value: Int32) -> Int32:
                 artifact.as_uri(),
                 digest,
                 manifest,
-                config_snapshot=ConfigSnapshot(
-                    str(n), "pipeline:Settings", (("n", n),)
-                ),
+                config_snapshot=snapshot,
             )
         )
     outcomes = ray.get(pending, timeout=30)
-    assert [item.value for item in outcomes] == [5, 29, -7]
+    assert [item.value for item in outcomes] == ([6, 36, -9] if multi else [5, 29, -7])

@@ -143,6 +143,7 @@ async def form(
                 initial_values={},
                 missing_fields=[],
                 removed_fields=[],
+                removed_classes=[],
                 config_status="NOT_REQUIRED",
             )
         active = await config.active_config(session, service)
@@ -200,7 +201,7 @@ async def detail(
         row = await owned(session, ServiceConfigVersion, service_id, version_id)
         origin = await owned(session, Revision, service_id, row.revision_id)
         active = await config.active_config(session, service)
-        current = active.values if active else {}
+        current = active.for_manifest(origin.manifest) if active else {}
         changed = sorted(
             k
             for k in current.keys() | row.values.keys()
@@ -210,9 +211,8 @@ async def detail(
             **summary(row),
             schema=origin.manifest["config_schema"],
             values=row.values,
-            compatible=bool(
-                active and active.config_schema_digest == row.config_schema_digest
-            ),
+            compatible=config.can_restore(active, row, origin),
+            config_class=origin.manifest.get("config_class"),
             changed_fields=changed,
             active=service.active_config_version_id == row.id,
         )
@@ -226,10 +226,29 @@ async def releases(
     limit: int = Query(30, ge=1, le=100),
 ) -> list[dict]:
     async with session_scope(request.app.state.session_factory) as session:
-        await PlatformRepository(session).get_service(service_id)
+        service = await PlatformRepository(session).get_service(service_id)
+        active = (
+            await session.get(Revision, service.active_revision_id)
+            if service.active_revision_id
+            else None
+        )
+        current = (
+            config.class_names(
+                active.manifest.get("config_schema", {}),
+                active.manifest.get("config_class"),
+            )
+            if active
+            else set()
+        )
         table = ServiceRelease
         query = (
-            select(table, Revision.revision, ServiceConfigVersion.version)
+            select(
+                table,
+                Revision.revision,
+                ServiceConfigVersion.version,
+                Revision.manifest["config_schema"],
+                Revision.manifest["config_class"].as_string(),
+            )
             .join(Revision, Revision.id == table.revision_id)
             .outerjoin(
                 ServiceConfigVersion, ServiceConfigVersion.id == table.config_version_id
@@ -247,8 +266,11 @@ async def releases(
                 runtime_profile_version_id=row.runtime_profile_version_id,
                 config_version_id=row.config_version_id,
                 config_version=number,
+                removed_classes=sorted(
+                    current - config.class_names(schema or {}, declaration)
+                ),
             )
-            for row, revision, number in rows
+            for row, revision, number, schema, declaration in rows
         ]
 
 

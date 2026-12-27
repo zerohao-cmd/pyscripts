@@ -16,5 +16,8 @@ def use_test_config(cls: type, **overrides: str | int) -> Iterator[None]:
         raise TypeError("expected an @config class")
     values = {**cls.__sc_defaults__, **overrides}
     check_values(cls.__sc_schema__, values)
-    with _bind(_Scope(_name(cls), MappingProxyType(values), platform=False)):
+    # Composable contexts keep other classes bound, including same-name fields.
+    bindings = dict(scope.values) if scope and scope.active else {}
+    bindings.update({(_name(cls), key): val for key, val in values.items()})
+    with _bind(_Scope(MappingProxyType(bindings), platform=False)):
         yield

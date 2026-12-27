@@ -1293,7 +1293,12 @@ const AdminConsole: Component<{
                             {item => (
                               <article class="revision-row">
                                 <div class="revision-row__timeline"><span classList={{ "timeline-dot": true, "is-active": item.status === "ACTIVE" }} /></div>
-                                <div class="revision-row__identity"><strong class="mono">{item.revision}</strong><span>{formatDate(item.created_at)}</span></div>
+                                <div class="revision-row__identity">
+                                  <strong class="mono">{item.revision}</strong><span>{formatDate(item.created_at)}</span>
+                                  <Show when={item.incompatible_sdk_constraint}>
+                                    <small class="config-warning">重新发布前请调整 pyscripts-hook{item.incompatible_sdk_constraint} 版本约束</small>
+                                  </Show>
+                                </div>
                                 <div class="revision-row__runtime"><span>runtime</span><strong class="mono">{item.runtime_profile}</strong></div>
                                 <div class="revision-row__endpoints"><span>{item.endpoints.length}</span> endpoints</div>
                                 <StatusBadge value={item.status} />

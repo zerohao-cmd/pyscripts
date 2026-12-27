@@ -17,6 +17,7 @@ from packaging.version import Version
 from sc_hook import SDK_VERSION
 
 from pyscripts.config import Settings
+from pyscripts.hook_sdk import compatible_previous_sdk, supports_published_sdk
 from pyscripts.ray_client import ensure_ray
 from pyscripts.runtime.probe import probe_environment
 
@@ -34,9 +35,12 @@ def validate_project_compatibility(
     *,
     requires_python: str,
     dependencies: list[str],
+    published_manifest: dict | None = None,
 ) -> None:
-    """Verify project constraints against one already-resolved environment."""
+    """Only a previously validated revision can use the compatibility path."""
 
+    if published_manifest is not None and not supports_published_sdk(published_manifest):
+        raise RuntimeProfileCompatibilityError("unsupported published Hook capabilities")
     python_version = Version(profile.version.python_version)
     if python_version not in SpecifierSet(requires_python):
         raise RuntimeProfileCompatibilityError(
@@ -65,6 +69,12 @@ def validate_project_compatibility(
         if version is None:
             errors.append(f"{requirement.name} is not installed")
         elif requirement.specifier and version not in requirement.specifier:
+            if (
+                name == "pyscripts-hook"
+                and published_manifest is not None
+                and compatible_previous_sdk(published_manifest, requirement.specifier)
+            ):
+                continue
             errors.append(
                 f"{requirement.name} {version} does not satisfy "
                 f"{requirement.specifier}"

@@ -6,11 +6,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 from packaging.version import Version
-from sc_hook._config import CONFIG_PROTOCOL
+from sc_hook import SDK_VERSION
+from sc_hook._config import CONFIG_PROTOCOL, SINGLE_CONFIG_PROTOCOL
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pyscripts import service_config as configs
+from pyscripts.hook_sdk import required_capabilities
 from pyscripts.models import (
     ApiAccessToken,
     ApiContract,
@@ -657,12 +659,20 @@ class PlatformRepository:
             )
         )
         target = RuntimeProfileRecord(label, version)
+        revisions = {
+            revision.id: revision
+            for revision in await self.session.scalars(
+                select(Revision).where(Revision.id.in_([b.revision_id for b in bindings]))
+            )
+        }
         for binding in bindings:
             requirements = dict(binding.validation_result or {})
             requires_python = requirements.get("requires_python")
             dependencies = requirements.get("dependencies")
-            if not isinstance(requires_python, str) or not isinstance(
-                dependencies, list
+            if (
+                binding.revision_id not in revisions
+                or not isinstance(requires_python, str)
+                or not isinstance(dependencies, list)
             ):
                 raise InvalidTransitionError(
                     "tracked revision is missing compatibility metadata; "
@@ -673,6 +683,7 @@ class PlatformRepository:
                     target,
                     requires_python=requires_python,
                     dependencies=[str(item) for item in dependencies],
+                    published_manifest=revisions[binding.revision_id].manifest,
                 )
             except RuntimeProfileCompatibilityError as error:
                 raise InvalidTransitionError(
@@ -686,23 +697,22 @@ class PlatformRepository:
                 **dict(binding.validation_result or {}),
                 "resolved_profile_ref": version.profile_ref,
             }
-            revision = await self.session.get(Revision, binding.revision_id)
-            if revision is not None:
-                revision.runtime_profile = version.profile_ref
-                manifest = dict(revision.manifest)
-                manifest["runtime"] = {
-                    **dict(manifest.get("runtime", {})),
-                    "label": label.name,
-                    "profile_ref": version.profile_ref,
-                    "environment_digest": version.environment_digest,
-                    "tracking_mode": RuntimeTrackingMode.TRACK_ACTIVE.value,
-                }
-                revision.manifest = manifest
-                service = services[revision.service_id]
-                if service.active_revision_id == revision.id:
-                    await configs.record_release(
-                        self.session, service, revision, "RUNTIME", actor
-                    )
+            revision = revisions[binding.revision_id]
+            revision.runtime_profile = version.profile_ref
+            manifest = dict(revision.manifest)
+            manifest["runtime"] = {
+                **dict(manifest.get("runtime", {})),
+                "label": label.name,
+                "profile_ref": version.profile_ref,
+                "environment_digest": version.environment_digest,
+                "tracking_mode": RuntimeTrackingMode.TRACK_ACTIVE.value,
+            }
+            revision.manifest = manifest
+            service = services[revision.service_id]
+            if service.active_revision_id == revision.id:
+                await configs.record_release(
+                    self.session, service, revision, "RUNTIME", actor
+                )
 
         label.active_version_id = version.id
         version.status = RuntimeProfileStatus.ACTIVE
@@ -794,15 +804,20 @@ class PlatformRepository:
             ).order_by(RuntimeProfileVersion.created_at)
         ))
 
-    async def list_revisions(self, service_id: uuid.UUID) -> list[Revision]:
-        if await self.session.get(Service, service_id) is None:
-            raise NotFoundError("service does not exist")
-        result = await self.session.scalars(
-            select(Revision)
+    async def revision_details(
+        self, service_id: uuid.UUID
+    ) -> list[tuple[Revision, list[str] | None]]:
+        await self.get_service(service_id)
+        result = await self.session.execute(
+            select(Revision, RevisionRuntimeProfile.validation_result["dependencies"])
+            .outerjoin(RevisionRuntimeProfile, RevisionRuntimeProfile.revision_id == Revision.id)
             .where(Revision.service_id == service_id)
             .order_by(Revision.created_at.desc())
         )
-        return list(result)
+        return [(revision, dependencies) for revision, dependencies in result]
+
+    async def list_revisions(self, service_id: uuid.UUID) -> list[Revision]:
+        return [revision for revision, _ in await self.revision_details(service_id)]
 
     async def find_revision(
         self,
@@ -957,13 +972,17 @@ class PlatformRepository:
         }
         if service_parameters:
             manifest["service_parameters"] = service_parameters
-        if request.config_class:
+        if request.config_schema:
             manifest.update(
                 config_class=request.config_class,
                 config_schema=request.config_schema,
-                config_protocol=CONFIG_PROTOCOL,
+                config_protocol=(
+                    SINGLE_CONFIG_PROTOCOL if request.config_class else CONFIG_PROTOCOL
+                ),
                 config_schema_digest=configs.schema_digest(request.config_schema),
             )
+        manifest["sdk_version"] = SDK_VERSION
+        manifest["required_capabilities"] = sorted(required_capabilities(manifest))
         if request.grpc_contract is not None:
             manifest["grpc_contract"] = request.grpc_contract.model_dump(
                 mode="json", exclude_none=True
@@ -1087,6 +1106,7 @@ class PlatformRepository:
                 profile,
                 requires_python=binding.validation_result["requires_python"],
                 dependencies=binding.validation_result["dependencies"],
+                published_manifest=revision.manifest,
             )
         except (KeyError, RuntimeProfileCompatibilityError) as error:
             raise InvalidTransitionError("release runtime is incompatible") from error
@@ -1527,7 +1547,7 @@ class PlatformRepository:
         self, target: ResolvedEndpoint, *, from_route: bool = False
     ) -> ResolvedEndpoint:
         version_id = target.config_version_id
-        if from_route and target.config_class:
+        if from_route and target.config_schema:
             # Same-revision edits are visible immediately. An already matched older
             # route must keep its original revision / runtime / config tuple.
             service = await self.session.scalar(
@@ -1560,7 +1580,7 @@ class PlatformRepository:
         *,
         transport: str,
     ) -> Invocation:
-        if target.config_class and (
+        if target.config_schema and (
             not target.config_snapshot
             or target.config_snapshot.version_id != str(target.config_version_id)
         ):

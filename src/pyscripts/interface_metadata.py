@@ -24,6 +24,7 @@ from pydantic import ValidationError
 from sc_hook import CAPABILITIES, SDK_VERSION, RemoteFunc, to_schema
 from sc_hook._config import CONFIG_PROTOCOL, collect_configs
 
+from pyscripts.hook_sdk import required_capabilities
 from pyscripts.schemas import EndpointSpec, RevisionInterfaceSpec
 
 if TYPE_CHECKING:
@@ -261,16 +262,20 @@ def _build_interface(
     declarations: list[type],
 ) -> RevisionInterfaceSpec:
     classes = {f"{cls.__module__}:{cls.__qualname__}": cls for cls in declarations}
-    if len(declarations) > 1:
-        raise InterfaceMetadataError("multiple config classes: " + ", ".join(classes))
-    name = next(iter(classes), None)
-    required = {"hook", "remote_call"}
-    if name:
-        required.add("config")
-    if any("service" in endpoint.io_type for endpoint in endpoints):
-        required.add("service_call")
-    if any(endpoint.time_out is not None for endpoint in endpoints):
-        required.add("endpoint_timeout")
+    if len(classes) != len(declarations):
+        raise InterfaceMetadataError("duplicate config class declaration")
+    # Existing single-class manifests keep their field names and digest.
+    name = next(iter(classes)) if len(classes) == 1 else None
+    schema = {
+        (field if name else f"{declaration}.{field}"): {"type": kind}
+        for declaration, cls in sorted(classes.items())
+        for field, kind in cls.__sc_schema__.items()
+    }
+    required = required_capabilities({
+        "config_class": name,
+        "config_schema": schema,
+        "endpoints": [endpoint.to_manifest() for endpoint in endpoints],
+    })
     if not CAPABILITIES.issuperset(required):
         raise InterfaceMetadataError("incompatible pyscripts-hook capabilities")
     try:
@@ -287,12 +292,7 @@ def _build_interface(
         return RevisionInterfaceSpec(
             endpoints=endpoints,
             config_class=name,
-            config_schema={
-                field: {"type": kind}
-                for field, kind in classes[name].__sc_schema__.items()
-            }
-            if name
-            else {},
+            config_schema=schema,
             runtime_profile=project.runtime_profile,
             requires_python=project.requires_python,
             dependencies=list(project.dependencies),

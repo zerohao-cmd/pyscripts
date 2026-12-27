@@ -35,7 +35,7 @@ async def test_cancelled_waiter_does_not_cancel_shared_initialization(tmp_path, 
     finally:
         release.set()
     loaded = await asyncio.wait_for(second, 5)
-    assert runtime._versions[("svc", "rev")] is loaded
+    assert runtime._versions[("svc", "rev", digest)] is loaded
     assert not runtime._load_tasks
     assert await runtime.drain("svc", "rev")
 
@@ -311,3 +311,31 @@ async def test_hook_async_endpoint_is_awaited(tmp_path: Path) -> None:
     )
 
     assert result == 42
+
+
+async def test_same_labels_separate_tasks_directories_and_draining(tmp_path):
+    runtime = VersionedRuntime(tmp_path / "runtime")
+    one, two = tmp_path / "a.zip", tmp_path / "b.zip"
+    a, b = build_artifact(one, 1), build_artifact(two, 2)
+    endpoints = [EndpointDefinition("add", "compute", "service:add")]
+
+    async def load(path, digest, ids):
+        return await runtime.ensure_loaded(
+            "alias", "r1", path.as_uri(), digest, endpoints, version_ids=ids
+        )
+
+    ids, recreated = ("service1", "rev1"), ("service2", "rev2")
+    first, second, third = await asyncio.gather(
+        load(one, a, ids), load(two, b, ids), load(one, a, recreated)
+    )
+    assert len({v.root for v in (first, second, third)}) == 3
+    assert len({v.module_prefix for v in (first, second, third)}) == 3
+    assert await load(one, "sha256:" + a.upper(), ids) is first
+    assert await runtime.drain("alias", "r1", version_ids=ids, artifact_digest=a)
+    assert not first.root.exists()
+    assert second.root.exists() and third.root.exists()
+    assert await load(two, b, ids) is second
+    assert await load(one, a, recreated) is third
+    assert await runtime.drain("alias", "r1", version_ids=ids)
+    assert not second.root.exists() and third.root.exists()
+    assert await runtime.drain("alias", "r1", version_ids=recreated)

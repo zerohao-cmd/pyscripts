@@ -274,6 +274,7 @@ class ProfilePoolScheduler:
             artifact_uri,
             target.artifact_digest,
             target.endpoint_manifest,
+            version_ids=(str(target.service_id), str(target.revision_id)),
             **({"dispatch": dispatch} if dispatch else {}),
             **(
                 {"config_snapshot": target.config_snapshot}
@@ -329,6 +330,7 @@ class ProfilePoolScheduler:
             artifact_uri,
             target.artifact_digest,
             target.endpoint_manifest,
+            version_ids=(str(target.service_id), str(target.revision_id)),
             **({"dispatch": dispatch} if dispatch else {}),
             **(
                 {"config_snapshot": target.config_snapshot}
@@ -497,6 +499,7 @@ class ProfilePoolScheduler:
                 environment_digest=profile.key,
                 service=target.service_name,
                 revision=target.revision,
+                version_ids=(str(target.service_id), str(target.revision_id)),
                 endpoint_id=target.endpoint_id,
                 context={
                     "request_id": str(request_id),
@@ -713,7 +716,7 @@ class ProfilePoolScheduler:
             f"pyscripts-runtime-{digest}-{replica}",
             *(
                 f"pyscripts-runtime-v{version}-{digest}-{replica}"
-                for version in range(2, 11)
+                for version in range(2, 14)
             ),
         )
 
@@ -1145,6 +1148,6 @@ class ProfilePoolScheduler:
     @staticmethod
     def _actor_name(runtime_profile: str, replica: int) -> str:
         digest = hashlib.sha256(runtime_profile.encode("utf-8")).hexdigest()[:20]
-        # V12 applies Hook timeouts to same-service child calls.
-        # Older actors may finish in-flight work before they are reclaimed.
-        return f"pyscripts-runtime-v12-{digest}-{replica}"
+        # V14 carries immutable service and revision IDs through nested calls.
+        # Drain older detached actors before they can receive the new protocol.
+        return f"pyscripts-runtime-v14-{digest}-{replica}"

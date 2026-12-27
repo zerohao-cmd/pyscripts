@@ -185,9 +185,9 @@ Ray 调度器按服务 UUID 校验调用方与目标端点。每一跳单独授�
 
 ## 服务级配置声明
 
-使用 `from sc_hook import config`，对普通类加 `@config`，见 [SDK 示例](./pyscripts_hook/README.md#service-configuration)。项目可声明 `pyscripts-hook>=0.2,<0.3`。每个 Revision 最多一个配置类，只接受原生 `str` 和 `int` 字段，生产环境必须显式填写所有字段。字段数、值长度和整数范围见 [配置限制](./CONFIG_PLAN.md#24-容量和版本)。
+使用 `from sc_hook import config`，对普通类加 `@config`，见 [SDK 示例](./pyscripts_hook/README.md#service-configuration)。多配置类项目可声明 `pyscripts-hook>=0.2.3,<0.3`。同一服务的多个模块级配置类共享一个配置版本，同名字段按模块和类隔离。仅接受原生 `str` 和 `int` 字段，生产环境必须显式填写所有字段。字段数、值长度和整数范围见 [配置限制](./CONFIG_PLAN.md#24-容量和版本)。
 
-配置类位于独立模块时，在 Hook 模块顶层导入或使用 `modules = ["service", "settings"]`。仅在函数体中导入的模块不会自动被发布探测发现。可以在模块顶层创建配置实例，读取字段和创建依赖其值的客户端应放在调用期间。生产值不进入参数、公开 Proto 或环境变量。字段类型变化或新增会暂停自动激活，移除全部配置需要管理员确认。
+配置类位于独立模块时，在 Hook 模块顶层导入或使用 `modules = ["service", "settings"]`。仅在函数体中导入的模块不会自动被发布探测发现。可以在模块顶层创建配置实例，读取字段和创建依赖其值的客户端应放在调用期间。生产值不进入参数、公开 Proto 或环境变量。字段类型变化或新增会暂停自动激活，移除任意完整配置类需要管理员确认。重命名类或移动模块会触发移除确认，新类需重新填写生产值。
 
 ## 发布流程
 

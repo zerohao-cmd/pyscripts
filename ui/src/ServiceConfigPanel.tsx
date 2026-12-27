@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type Component } from "solid-js";
 import { api, ApiError } from "./api";
-import { draftValues, validateConfig } from "./serviceConfig";
+import { configGroups, draftValues, removalNotice, validateConfig } from "./serviceConfig";
 import type { ConfigDetail, ConfigForm, ConfigVersion, Release, Revision, Service } from "./types";
 
 const changeLabel = { ADDED: "新增", TYPE_CHANGED: "类型变更", UNCHANGED: "沿用" };
@@ -29,6 +29,7 @@ export const ServiceConfigPanel: Component<{
   const [moreVersions, setMoreVersions] = createSignal(false);
   const [moreReleases, setMoreReleases] = createSignal(false);
   const checked = createMemo(() => validateConfig(form() ?? { fields: [], initial_values: {} }, draft()));
+  const groups = createMemo(() => configGroups(form()?.fields ?? []));
   const dirty = () => checked().changes.length > 0;
   const canLeave = () => !dirty() || window.confirm("放弃未保存的生产配置修改？");
   const beforeUnload = (event: BeforeUnloadEvent) => {
@@ -102,21 +103,21 @@ export const ServiceConfigPanel: Component<{
     const f = form();
     if (!f || busy() || (restore && !canLeave())) return;
     const release = restore && "runtime_profile" in restore ? restore : undefined;
-    const removal = release ? !release.config_version_id && !!f.active_config_version_id :
-      !restore && f.config_status === "REMOVAL_PENDING";
+    const removed = release ? release.removed_classes : restore ? [] : f.removed_classes;
+    const notice = removalNotice(removed, release ? !release.config_version_id : !f.fields.length);
     const activating = f.revision_status === "READY";
     const changes = [...checked().changes, ...f.removed_fields];
     const operation = release
       ? `恢复发布 #${release.version}，切换到 ${release.revision} · ${release.runtime_profile} · ${versionLabel(release.config_version)}。恢复旧环境时将固定该环境版本。`
-      : restore ? `复制 V${restore.version} 生成新的配置版本，保留当前代码。`
+      : restore ? `将 V${restore.version} 的全部配置复制为新版本，保留当前代码。`
       : `${activating ? "保存并激活" : "保存配置"} ${f.revision}。变更字段为 ${changes.join("、") || "无"}。`;
     const impact = props.service.status === "STOPPED" ? "保存后服务仍停止。" : "仅对新调用生效。";
-    if (!window.confirm(`${props.service.name} · 当前${versionLabel(f.active_config_version)}\n${operation}\n${removal ? "将移除全部生产配置，请检查是否漏掉配置模块。\n" : ""}${impact}`)) return;
+    if (!window.confirm(`${props.service.name} · 当前${versionLabel(f.active_config_version)}\n${operation}\n${notice ? notice + "\n" : ""}${impact}`)) return;
     const expected = {
       expected_active_revision_id: f.active_revision_id,
       expected_active_config_version_id: f.active_config_version_id,
       expected_release_id: f.release_id,
-      confirm_removal: removal,
+      confirm_removal: removed.length > 0,
     };
     setBusy(true); setError(""); setServerErrors({});
     try {
@@ -162,32 +163,52 @@ export const ServiceConfigPanel: Component<{
           </div>
           <Show when={props.service.status === "STOPPED"}><p class="config-warning">保存后服务仍停止。</p></Show>
           <Show when={f.config_status === "REMOVAL_PENDING"}>
-            <p class="config-warning">此版本未发现配置类。请检查模块导入，确认后将移除全部生产配置，历史版本仍保留。</p>
+            <p class="config-warning">{removalNotice(f.removed_classes, !f.fields.length)}</p>
           </Show>
           <Show when={f.config_status === "NOT_REQUIRED"}><p>此版本无需配置。</p></Show>
           <Show when={f.fields.length}>
             <p>源码默认值仅用于测试。请勿填写密码、令牌或私钥。</p>
-            <For each={f.fields}>{field => {
-              const key = field.name;
-              const raw = () => Object.hasOwn(draft(), key) ? draft()[key] : undefined;
-              const message = () => checked().errors[key] ?? (Object.hasOwn(serverErrors(), key) && serverErrors()[key]);
-              const modified = () => checked().changes.includes(key);
-              return <div class="config-field">
-                <label for={"config-" + key}><strong class="mono">{key}</strong> <small>{field.type}</small>
-                  <span>{modified() ? "已修改" : changeLabel[field.change]}</span>
-                </label>
-                <div>
-                  <Show when={field.type === "str"} fallback={
-                    <input id={"config-" + key} autocomplete="off" disabled={busy()} value={raw() ?? ""}
-                      onInput={e => update(key, e.currentTarget.value)} />
-                  }>
-                    <textarea id={"config-" + key} rows={2} autocomplete="off" disabled={busy() || raw() === ""}
-                      value={raw() ?? ""} onInput={e => update(key, e.currentTarget.value || undefined)} />
-                    <label class="config-empty"><input type="checkbox" disabled={busy()} checked={raw() === ""}
-                      onChange={e => update(key, e.currentTarget.checked ? "" : undefined)} />使用空字符串</label>
-                  </Show>
-                  <Show when={message()}><small class="config-warning">{message()}</small></Show>
-                </div>
+            <Show when={groups().length > 1}>
+              <p class="config-summary">{groups().length} 个配置类 · 统一保存为一个版本，回滚时一并恢复。</p>
+            </Show>
+            <For each={groups()}>{group => {
+              const invalid = () => group.fields.filter(({ name }) =>
+                checked().errors[name] || Object.hasOwn(serverErrors(), name)).length;
+              const modifiedCount = () => group.fields.filter(({ name }) => checked().changes.includes(name)).length;
+              return <div classList={{ "config-group": !!group.declaration }}
+                role="group" aria-label={group.declaration || "生产配置"}>
+                <Show when={group.declaration}>
+                  <div class="config-group-title">
+                    <strong class="mono">{group.className}</strong>
+                    <code>{group.module}</code>
+                    <small classList={{ "config-warning": invalid() > 0 }}>
+                      {group.fields.length} 项{invalid() ? " · 待处理 " + invalid() : modifiedCount() ? " · 已修改 " + modifiedCount() : ""}
+                    </small>
+                  </div>
+                </Show>
+                <For each={group.fields}>{field => {
+                  const key = field.name;
+                  const raw = () => Object.hasOwn(draft(), key) ? draft()[key] : undefined;
+                  const message = () => checked().errors[key] ?? (Object.hasOwn(serverErrors(), key) && serverErrors()[key]);
+                  const modified = () => checked().changes.includes(key);
+                  return <div class="config-field">
+                    <label for={"config-" + key}><strong class="mono">{field.label}</strong> <small>{field.type}</small>
+                      <span>{modified() ? "已修改" : changeLabel[field.change]}</span>
+                    </label>
+                    <div>
+                      <Show when={field.type === "str"} fallback={
+                        <input id={"config-" + key} autocomplete="off" disabled={busy()} value={raw() ?? ""}
+                          onInput={e => update(key, e.currentTarget.value)} />
+                      }>
+                        <textarea id={"config-" + key} rows={2} autocomplete="off" disabled={busy() || raw() === ""}
+                          value={raw() ?? ""} onInput={e => update(key, e.currentTarget.value || undefined)} />
+                        <label class="config-empty"><input type="checkbox" disabled={busy()} checked={raw() === ""}
+                          onChange={e => update(key, e.currentTarget.checked ? "" : undefined)} />使用空字符串</label>
+                      </Show>
+                      <Show when={message()}><small class="config-warning">{message()}</small></Show>
+                    </div>
+                  </div>;
+                }}</For>
               </div>;
             }}</For>
           </Show>
@@ -208,11 +229,26 @@ export const ServiceConfigPanel: Component<{
       <section class="detail-section">
         <header class="section-heading"><h3>配置历史</h3><span>回滚只改变当前代码的配置</span></header>
         <Show when={preview()} keyed>{v => <div class="config-preview">
-          <div class="config-actions"><strong>V{v.version} · {v.compatible ? "字段兼容" : "字段不兼容"}</strong>
+          <div class="config-actions"><strong>V{v.version} · {v.compatible ? "配置兼容" : "配置不兼容"}</strong>
             <button class="text-button" onClick={() => setPreview(undefined)}>关闭预览</button>
             <button disabled={!v.compatible || v.active || busy()} class="button button--outline" onClick={() => void submit(v)}>回滚配置</button>
           </div>
-          <p>差异字段 {v.changed_fields.join("、") || "无"}</p><pre>{JSON.stringify(v.values, null, 2)}</pre>
+          <Show when={v.config_class}><p>历史配置类 <code>{v.config_class}</code></p></Show>
+          <Show when={!v.compatible}><p class="config-warning">配置类或字段与当前代码不匹配。如需同时恢复代码和配置，请在发布记录中恢复对应版本。</p></Show>
+          <p>差异字段 {v.changed_fields.join("、") || "无"}</p>
+          <For each={configGroups(Object.keys(v.values).map(name => ({ name })))}>{group =>
+            <div class="config-version-group">
+              <Show when={group.declaration}>
+                <div class="config-group-title"><strong class="mono">{group.className}</strong><code>{group.module}</code></div>
+              </Show>
+              <For each={group.fields}>{field =>
+                <div class="config-version-value">
+                  <code classList={{ "config-warning": v.changed_fields.includes(field.name) }}>{field.label}</code>
+                  <code>{JSON.stringify(v.values[field.name])}</code>
+                </div>
+              }</For>
+            </div>
+          }</For>
         </div>}</Show>
         <For each={versions()} fallback={<p>尚未保存生产配置。</p>}>{v =>
           <div class="config-history"><strong>V{v.version} {v.active && "· 当前"}</strong>

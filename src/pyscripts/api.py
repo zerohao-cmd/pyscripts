@@ -48,6 +48,7 @@ from pyscripts.grpc_gateway.server import (
     GrpcInvocationDispatcher,
     refresh_routes_forever,
 )
+from pyscripts.hook_sdk import incompatible_sdk_constraint
 from pyscripts.interface_metadata import (
     ArtifactInterfaceInspector,
     ArtifactProjectSpec,
@@ -721,10 +722,11 @@ def create_app(
         )
 
     def revision_detail_response(
-        revision: Any, active: ServiceConfigVersion | None
+        revision: Revision, active: configs.ActiveConfig | None, dependencies: list[str] | None,
     ) -> RevisionDetailResponse:
         return RevisionDetailResponse(
             **configs.revision_status(revision, active),
+            incompatible_sdk_constraint=incompatible_sdk_constraint(dependencies),
             id=revision.id,
             service_id=revision.service_id,
             revision=revision.revision,
@@ -748,16 +750,12 @@ def create_app(
         try:
             repository = PlatformRepository(session)
             service = await repository.get_service(service_id)
-            revisions = await repository.list_revisions(service_id)
+            details = await repository.revision_details(service_id)
         except NotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
-        active_revision = next(
-            (
-                revision
-                for revision in revisions
-                if revision.id == service.active_revision_id
-            ),
-            None,
+        active_revision, dependencies = next(
+            (row for row in details if row[0].id == service.active_revision_id),
+            (None, None),
         )
         endpoints = (
             [dict(item) for item in active_revision.manifest["endpoints"]]
@@ -772,7 +770,7 @@ def create_app(
             endpoint["log_retention_count"] = retention_counts[endpoint["id"]]
         active = await configs.active_config(session, service)
         active_revision_response = (
-            revision_detail_response(active_revision, active)
+            revision_detail_response(active_revision, active, dependencies)
             if active_revision is not None
             else None
         )
@@ -787,10 +785,10 @@ def create_app(
                 r.status.value == "READY"
                 and configs.compare(r, active)["config_status"]
                 in ("PENDING", "REMOVAL_PENDING")
-                for r in revisions
+                for r, _ in details
             ),
             invocation_timeout_seconds=app_settings.invocation_timeout_seconds,
-            revision_count=len(revisions),
+            revision_count=len(details),
             active_revision=active_revision_response,
             endpoints=endpoints,
         )
@@ -924,12 +922,15 @@ def create_app(
         session: SessionDependency,
     ) -> list[RevisionDetailResponse]:
         try:
-            revisions = await PlatformRepository(session).list_revisions(service_id)
+            details = await PlatformRepository(session).revision_details(service_id)
         except NotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
         service = await PlatformRepository(session).get_service(service_id)
         active = await configs.active_config(session, service)
-        return [revision_detail_response(revision, active) for revision in revisions]
+        return [
+            revision_detail_response(revision, active, dependencies)
+            for revision, dependencies in details
+        ]
 
     def invocation_response(record: Any) -> InvocationListItemResponse:
         invocation = record.invocation

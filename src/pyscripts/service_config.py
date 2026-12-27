@@ -6,20 +6,21 @@ import hashlib
 import json
 import uuid
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any
 
-from sc_hook import CAPABILITIES
 from sc_hook._config import (
     CONFIG_PROTOCOL,
+    SINGLE_CONFIG_PROTOCOL,
     ConfigSnapshot,
     ConfigValueError,
-    check_schema,
     check_values,
 )
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pyscripts.hook_sdk import supports_published_sdk
 from pyscripts.models import (
     OutboxEvent,
     Revision,
@@ -29,6 +30,7 @@ from pyscripts.models import (
     ServiceConfigVersion,
     ServiceRelease,
 )
+from pyscripts.schemas import validate_config_schema
 
 
 class ConfigError(Exception):
@@ -57,13 +59,14 @@ def supports_config(manifest: dict) -> bool:
     if not any(
         key in manifest for key in ("config_class", "config_schema", "config_protocol")
     ):
-        return True
+        return supports_published_sdk(manifest)
     try:
-        check_schema(schema_types(manifest))
+        declaration = manifest.get("config_class")
+        validate_config_schema(declaration, manifest["config_schema"])
         return bool(
-            manifest.get("config_class")
-            and manifest.get("config_protocol") == CONFIG_PROTOCOL
-            and {"hook", "remote_call", "config"} <= CAPABILITIES
+            manifest.get("config_protocol")
+            == (SINGLE_CONFIG_PROTOCOL if declaration else CONFIG_PROTOCOL)
+            and supports_published_sdk(manifest)
             and manifest["config_schema_digest"]
             == schema_digest(manifest["config_schema"])
         )
@@ -71,8 +74,53 @@ def supports_config(manifest: dict) -> bool:
         return False
 
 
-def compare(revision: Revision, active: ServiceConfigVersion | None) -> dict[str, Any]:
-    old = active.values if active else {}
+def class_names(fields: dict, declaration: str | None) -> set[str]:
+    if declaration:
+        return {declaration}
+    return {key.rpartition(".")[0] for key in fields}
+
+
+def _align[T](
+    old: dict[str, T], previous_class: str | None, target_class: str | None
+) -> dict[str, T]:
+    # Only the legacy single-class format has bare keys. When crossing formats,
+    # match the full declaration, never copy a value to another class by suffix.
+    if previous_class and previous_class != target_class:
+        return {f"{previous_class}.{key}": value for key, value in old.items()}
+    if target_class and not previous_class:
+        return {
+            key.removeprefix(f"{target_class}."): value for key, value in old.items()
+        }
+    return old
+
+
+@dataclass(frozen=True)
+class ActiveConfig:
+    version: int
+    config_schema_digest: str
+    declaration: str | None
+    values: dict = field(repr=False)
+
+    def for_manifest(self, manifest: dict) -> dict:
+        if not manifest.get("config_schema"):
+            return self.values
+        return _align(self.values, self.declaration, manifest.get("config_class"))
+
+
+def can_restore(
+    active: ActiveConfig | None, version: ServiceConfigVersion, origin: Revision
+) -> bool:
+    # Protocol 1 hashes bare fields, so the digest alone cannot distinguish
+    # two unrelated single classes that happen to have the same shape.
+    return bool(
+        active
+        and active.config_schema_digest == version.config_schema_digest
+        and active.declaration == origin.manifest.get("config_class")
+    )
+
+
+def compare(revision: Revision, active: ActiveConfig | None) -> dict[str, Any]:
+    old = active.for_manifest(revision.manifest) if active else {}
     schema = schema_types(revision.manifest)
     fields, missing, initial = [], [], {}
     for name, kind in schema.items():
@@ -86,8 +134,14 @@ def compare(revision: Revision, active: ServiceConfigVersion | None) -> dict[str
         fields.append({"name": name, "type": kind, "change": change})
         if change != "UNCHANGED":
             missing.append(name)
-    if not schema:
-        status = "REMOVAL_PENDING" if active else "NOT_REQUIRED"
+    current = class_names(active.values, active.declaration) if active else set()
+    removed = sorted(
+        current - class_names(schema, revision.manifest.get("config_class"))
+    )
+    if removed:
+        status = "REMOVAL_PENDING"
+    elif not schema:
+        status = "NOT_REQUIRED"
     else:
         status = "PENDING" if missing else "COMPLETE"
     return {
@@ -95,11 +149,12 @@ def compare(revision: Revision, active: ServiceConfigVersion | None) -> dict[str
         "missing_fields": missing,
         "fields": fields,
         "removed_fields": sorted(old.keys() - schema.keys()),
+        "removed_classes": removed,
         "initial_values": initial,
     }
 
 
-def revision_status(revision: Revision, active: ServiceConfigVersion | None) -> dict:
+def revision_status(revision: Revision, active: ActiveConfig | None) -> dict:
     diff = compare(revision, active)
     return {
         "config_status": diff["config_status"],
@@ -118,35 +173,58 @@ async def pending_services(
     rows = (
         await session.execute(
             select(
-                Revision.service_id, Revision.id, Revision.manifest["config_schema"]
+                Revision.service_id,
+                Revision.id,
+                Revision.manifest["config_schema"],
+                Revision.manifest["config_class"].as_string(),
             ).where(
                 Revision.service_id.in_([s.id for s in services]),
                 (Revision.status == RevisionStatus.READY) | Revision.id.in_(active_ids),
             )
         )
     ).all()
-    current = {sid: schema or {} for sid, rid, schema in rows if rid in active_ids}
+    current = {
+        sid: (schema or {}, name)
+        for sid, rid, schema, name in rows
+        if rid in active_ids
+    }
     waiting = set()
-    for sid, rid, schema in rows:
+    for sid, rid, schema, name in rows:
         if rid in active_ids:
             continue
-        previous = current.get(sid, {})
-        if (previous and not schema) or any(
+        old, previous_class = current.get(sid, ({}, None))
+        previous = _align(old, previous_class, name)
+        if class_names(old, previous_class) - class_names(schema or {}, name) or any(
             previous.get(k) != field for k, field in (schema or {}).items()
         ):
             waiting.add(sid)
     return waiting
 
 
-async def active_config(
-    session: AsyncSession, service: Service
-) -> ServiceConfigVersion | None:
+async def active_config(session: AsyncSession, service: Service) -> ActiveConfig | None:
     if not service.active_config_version_id:
         return None
-    row = await session.get(ServiceConfigVersion, service.active_config_version_id)
-    if not row or row.service_id != service.id:
+    # A single-class revision can reuse an older version after moving its
+    # declaration. Use the active code's class name, not the version's origin.
+    row = (
+        await session.execute(
+            select(
+                ServiceConfigVersion.version,
+                ServiceConfigVersion.config_schema_digest,
+                Revision.manifest["config_class"].as_string(),
+                ServiceConfigVersion.values,
+            )
+            .join(Revision, Revision.id == service.active_revision_id)
+            .where(
+                ServiceConfigVersion.id == service.active_config_version_id,
+                ServiceConfigVersion.service_id == service.id,
+                Revision.service_id == service.id,
+            )
+        )
+    ).one_or_none()
+    if row is None:
         raise ConfigError("CONFIG_NOT_READY", "Active configuration unavailable")
-    return row
+    return ActiveConfig(*row)
 
 
 async def select_config(
@@ -167,7 +245,11 @@ async def select_config(
     digest = revision.manifest.get("config_schema_digest")
     if diff["config_status"] == "REMOVAL_PENDING" and not confirm_removal:
         raise ConfigError(
-            "CONFIG_REMOVAL_PENDING", "Confirm removal of all production fields"
+            "CONFIG_REMOVAL_PENDING",
+            "Confirm removal of configuration classes",
+            fields=dict.fromkeys(
+                diff["removed_classes"], "removal requires confirmation"
+            ),
         )
     if release:
         if release.service_id != service.id or release.revision_id != revision.id:
@@ -199,6 +281,17 @@ async def select_config(
                 "Incompatible configuration schema",
                 fields=differences,
             )
+        if not release:
+            origin = await session.get(Revision, restore.revision_id)
+            if (
+                not origin
+                or origin.service_id != service.id
+                or not can_restore(active, restore, origin)
+            ):
+                raise ConfigError(
+                    "CONFIG_SCHEMA_MISMATCH",
+                    "Configuration classes differ. Restore the complete release instead.",
+                )
         values = restore.values
     if values is None and diff["missing_fields"]:
         raise ConfigError(
@@ -222,6 +315,7 @@ async def select_config(
     if (
         not restore
         and active
+        and active.declaration == revision.manifest.get("config_class")
         and digest == active.config_schema_digest
         and active.values == data
     ):
@@ -329,7 +423,7 @@ async def snapshot(
 ) -> ConfigSnapshot | None:
     if not schema and not declaration and version_id is None:
         return None
-    if not version_id or not declaration or not schema:
+    if not version_id or not schema:
         raise ConfigError("CONFIG_NOT_READY", "Missing production configuration")
     digest = schema_digest(schema)
     key = (service_id, version_id, digest)
@@ -358,4 +452,9 @@ async def snapshot(
             _cache[key] = entries
             if len(_cache) > CACHE_SIZE:
                 _cache.popitem(last=False)
-    return ConfigSnapshot(str(version_id), declaration, entries)
+    return ConfigSnapshot(
+        str(version_id),
+        declaration,
+        entries,
+        protocol=SINGLE_CONFIG_PROTOCOL if declaration else CONFIG_PROTOCOL,
+    )
