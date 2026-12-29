@@ -485,7 +485,7 @@ def test_ui_is_served_when_distribution_exists(tmp_path: Path) -> None:
     )
 
     with TestClient(app) as client:
-        for path in ("/", "/index.html", "/api-docs", "/api-docs/", "/api-docs/rest", "/api-docs/rest/", "/api-docs/grpc", "/api-docs/grpc/", "/api-docs/types", "/api-docs/types/"):
+        for path in ("/", "/index.html", "/api-docs", "/api-docs/", "/api-docs/rest", "/api-docs/rest/", "/api-docs/grpc", "/api-docs/grpc/", "/api-docs/rest/async", "/api-docs/rest/async/", "/api-docs/grpc/async", "/api-docs/grpc/async/", "/api-docs/types", "/api-docs/types/"):
             response = client.get(path)
             assert response.status_code == 200, path
             assert "pyscripts console" in response.text

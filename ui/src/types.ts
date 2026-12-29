@@ -174,6 +174,9 @@ export interface PublicEndpoint {
   grpc_submit_method?: string | null;
   grpc_result_method?: string | null;
   rest_task_path?: string | null;
+  rest_submit_path?: string | null;
+  rest_status_path?: string | null;
+  rest_result_path?: string | null;
 }
 
 export interface PublicService {

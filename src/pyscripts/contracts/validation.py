@@ -15,10 +15,12 @@ from typing import Any, Mapping
 
 from pyscripts.contracts.temporal import datetime_from_milliseconds, datetime_to_milliseconds
 
-_SIGNED_32 = {"Int32", "Sint32", "Sfixed32", "Int"}
-_SIGNED_64 = {"Int64", "Sint64", "Sfixed64", "Bigint"}
-_UNSIGNED_32 = {"Uint32", "Fixed32"}
-_UNSIGNED_64 = {"Uint64", "Fixed64"}
+_INTEGER_TYPES = {
+    **dict.fromkeys(("Int32", "Sint32", "Sfixed32", "Int"), ("int32", -(2**31), 2**31 - 1)),
+    **dict.fromkeys(("Int64", "Sint64", "Sfixed64", "Bigint"), ("int64", -(2**63), 2**63 - 1)),
+    **dict.fromkeys(("Uint32", "Fixed32"), ("uint32", 0, 2**32 - 1)),
+    **dict.fromkeys(("Uint64", "Fixed64"), ("uint64", 0, 2**64 - 1)),
+}
 
 
 class ContractValidationError(ValueError):
@@ -103,13 +105,10 @@ def _convert_value(
             _convert_value(child, schema["items"], (*location, index), encode=encode, native=native)
             for index, child in enumerate(value)
         ]
-    if kind in _SIGNED_32 | _SIGNED_64 | _UNSIGNED_32 | _UNSIGNED_64:
+    if kind in _INTEGER_TYPES:
         if type(value) is not int:
             reject(f"expected {kind} integer")
-        bits = 32 if kind in _SIGNED_32 | _UNSIGNED_32 else 64
-        unsigned = kind in _UNSIGNED_32 | _UNSIGNED_64
-        lower = 0 if unsigned else -(1 << (bits - 1))
-        upper = (1 << (bits if unsigned else bits - 1)) - 1
+        _, lower, upper = _INTEGER_TYPES[kind]
         if not lower <= value <= upper:
             reject(f"integer outside {kind} range")
         return value
@@ -239,3 +238,53 @@ _DATETIME_TZ_SCHEMA = {
         "offset_minutes": {"type": "Sint32"},
     },
 }
+
+
+def wire_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Describe the JSON wire types, including the non-native Hook types."""
+    # Early manifests did not always declare a return schema.
+    if not schema:
+        return {}
+    kind = schema["type"]
+    if kind == "Struct":
+        fields = {k: wire_schema(v) for k, v in schema.get("properties", {}).items()}
+        return {
+            "type": "object",
+            "properties": fields,
+            "required": schema.get("required", list(fields)),
+            "additionalProperties": schema.get("additionalProperties", False),
+        }
+    if kind == "List":
+        return {"type": "array", "items": wire_schema(schema["items"])}
+    if kind == "Date":
+        return {
+            **wire_schema(_DATE_SCHEMA),
+            "description": "Valid calendar date",
+        }
+    if kind == "DatetimeTz":
+        result = wire_schema(_DATETIME_TZ_SCHEMA)
+        result["properties"]["offset_minutes"].update(minimum=-1439, maximum=1439)
+        result["properties"]["timestamp"]["description"] = "Unix milliseconds"
+        return result
+    if kind == "Datetime":
+        return {**wire_schema({"type": "Sint64"}), "description": "Unix milliseconds"}
+    if kind in {"Bytes", "ArrowTable"}:
+        return {
+            "type": "string",
+            "format": "byte",
+            "contentEncoding": "base64",
+            "description": "Arrow IPC stream" if kind == "ArrowTable" else "Bytes",
+        }
+    if kind in {"Float", "Double"}:
+        return {"type": "number", "format": kind.lower()}
+    if kind in {"Bool", "String"}:
+        return {"type": "boolean" if kind == "Bool" else "string"}
+    if kind in _INTEGER_TYPES:
+        format_name, lower, upper = _INTEGER_TYPES[kind]
+        return {
+            "type": "integer",
+            "format": format_name,
+            "minimum": lower,
+            "maximum": upper,
+        }
+    raise ValueError(f"Unsupported REST type {kind}")

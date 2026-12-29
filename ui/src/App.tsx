@@ -14,6 +14,7 @@ import { ServiceCallsPanel, ServiceCallTrace } from "./ServiceCallsPanel";
 import { ServiceConfigPanel } from "./ServiceConfigPanel";
 import { needsConfig } from "./serviceConfig";
 import { ApiError, api } from "./api";
+import { docLink, restPaths } from "./apiRoutes";
 import { endpointParameters, endpointTimeout, invocationPolicy } from "./invocationPolicy";
 import { InvocationId } from "./InvocationId";
 import { ActorPools, RuntimeOverviewBar, ServiceMonitor } from "./RuntimeMonitor";
@@ -1365,11 +1366,27 @@ const AdminConsole: Component<{
                                     <div><span>参数</span><code>{endpointParameters(endpoint).join(", ") || "无"}</code></div>
                                     <div><span>调用超时</span>{endpointTimeout(endpoint) ?? serviceDetail()?.invocation_timeout_seconds} 秒 · {endpointTimeout(endpoint) == null ? "全局默认" : "@hook 设置"}</div>
                                     <Show when={(endpoint.io_type ?? ["rest"]).includes("rest")}>
-                                      <code>POST /v1/services/{service.name}/{endpoint.id}</code>
+                                      <div class="endpoint-routes">
+                                        <a href={docLink("/api-docs/rest", service.name, endpoint.id)}>同步调用</a>
+                                        <code>POST {restPaths(service.name, endpoint.id).sync}</code>
+                                        <a href={docLink("/api-docs/rest/async", service.name, endpoint.id)}>异步注册</a>
+                                        <code>PUT {restPaths(service.name, endpoint.id).submit}</code>
+                                        <a href={docLink("/api-docs/rest/async", service.name, endpoint.id) + "#status"}>查询状态</a>
+                                        <code>GET {restPaths(service.name, endpoint.id).status}</code>
+                                        <a href={docLink("/api-docs/rest/async", service.name, endpoint.id) + "#result"}>获取结果</a>
+                                        <code>GET {restPaths(service.name, endpoint.id).result}</code>
+                                      </div>
                                     </Show>
                                     <Show when={endpoint.io_type?.includes("service")}><code>service("{service.name}")["{endpoint.id}"].remote_call(…)</code></Show>
                                     <Show when={endpoint.grpc} keyed>{grpc =>
-                                      <div><span>gRPC{grpc.generated ? " · AUTO" : ""}</span><code title={`${grpc.service}/${grpc.method}`}>{grpcMethodName(grpc.service, grpc.method)}</code></div>
+                                      <div class="endpoint-routes">
+                                        <a href={docLink("/api-docs/grpc", service.name, endpoint.id)}>gRPC 同步</a>
+                                        <code title={`${grpc.service}/${grpc.method}`}>{grpcMethodName(grpc.service, grpc.method)}</code>
+                                        <Show when={grpc.generated}>
+                                          <a href={docLink("/api-docs/grpc/async", service.name, endpoint.id)}>gRPC 异步</a>
+                                          <code>Submit{grpc.method} · GetTaskStatus · Get{grpc.method}Result</code>
+                                        </Show>
+                                      </div>
                                     }</Show>
                                   </div>
                                 </details>

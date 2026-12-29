@@ -1,6 +1,6 @@
 # PyScripts 服务配置改造计划
 
-> 当前工作区已经实现 SDK、管理端、存储和同步 REST / gRPC 执行路径。生产部署需按第 8.2 节升级。异步任务的注册及恢复仍在设计阶段，详见 [TASK_API_PLAN.md](TASK_API_PLAN.md)。
+> SDK、管理端、存储及 REST 和 gRPC 的同步与异步执行路径均已实现。生产部署需按第 8.2 节升级。异步登记、按 ID 查询和结果读取见 [TASK_API_PLAN.md](TASK_API_PLAN.md)。
 
 ## 1. 用户可以做什么
 

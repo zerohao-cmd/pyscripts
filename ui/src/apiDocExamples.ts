@@ -1,3 +1,4 @@
+import { restPaths } from "./apiRoutes";
 import type { PublicEndpoint, PublicService } from "./types";
 
 export type Transport = "rest" | "grpc";
@@ -61,7 +62,7 @@ export function requestSample(endpoint: PublicEndpoint, transport: Transport) {
 export function responseSample(service: PublicService, endpoint: PublicEndpoint, transport: Transport) {
   const result = sampleValue(endpoint.response_schema, transport);
   const execution = {
-    request_id: "00000000-0000-4000-8000-000000000001", service: service.name,
+    request_id: sampleTaskId, service: service.name,
     revision: service.revision,
     ...(transport === "grpc" ? { endpoint: endpoint.id } : {}),
     status: transport === "grpc" ? "PYSCRIPTS_EXECUTION_STATUS_SUCCEEDED" : "SUCCEEDED",
@@ -103,26 +104,62 @@ export const demoEndpoint: PublicEndpoint = {
 };
 export const demoService: PublicService = { name: "example", revision: "example-revision", endpoints: [demoEndpoint], grpc_contract_url: null };
 
+export const sampleTaskId = "00000000-0000-4000-8000-000000000001";
+
+export function taskInfoSample(service: PublicService, endpoint: PublicEndpoint, transport: Transport, done: boolean) {
+  const paths = restPaths(service.name, endpoint.id, endpoint);
+  return {
+    task_id: sampleTaskId, service: service.name, endpoint: endpoint.id, revision: service.revision,
+    transport: transport.toUpperCase(), status: done ? "SUCCEEDED" : "RUNNING",
+    ...(transport === "rest" ? {
+      status_url: paths.status.replace("{task_id}", sampleTaskId),
+      result_url: paths.result.replace("{task_id}", sampleTaskId),
+    } : {}),
+    created_at: "2026-01-01T10:00:00Z", started_at: "2026-01-01T10:00:01Z",
+    finished_at: done ? "2026-01-01T10:00:03Z" : null,
+    available_formats: done ? endpoint.io_type.map(x => x.toUpperCase()) : [],
+    result_expires_at: done ? "2026-01-02T10:00:03Z" : null,
+    dedup_expires_at: done ? "2026-01-08T10:00:03Z" : null,
+    error: null, error_code: null, format_errors: {},
+    contract_id: endpoint.grpc_result_method ? "00000000-0000-4000-8000-000000000002" : null,
+    grpc_result_method: endpoint.grpc_result_method ?? null, retry_after_ms: done ? 0 : 1000,
+  };
+}
+
+export function restCommand(service: PublicService, endpoint: PublicEndpoint, origin: string,
+  operation: "sync" | "submit" | "status" | "result") {
+  const paths = restPaths(service.name, endpoint.id, endpoint);
+  const method = { sync: "POST", submit: "PUT", status: "GET", result: "GET" }[operation];
+  const url = origin + paths[operation].replace("{task_id}", "${TASK_ID:?}");
+  const lines = [`curl --fail-with-body -X ${method} "${url}"`, '  -H "Authorization: Bearer ${PYSCRIPTS_API_TOKEN:?}"'];
+  if (method !== "GET") {
+    lines.push("  -H 'Content-Type: application/json'", `  --data '${JSON.stringify(requestSample(endpoint, "rest"))}'`);
+  }
+  return lines.join(" \\\n");
+}
+
 export function taskSample(service: PublicService, endpoint: PublicEndpoint, transport: Transport, origin: string) {
-  const polling = 'while info["status"] in ("ACCEPTED", "RUNNING"):\n    time.sleep(info["retry_after_ms"] / 1000)';
   if (transport === "rest") {
-    const body = JSON.stringify({ service: service.name, endpoint: endpoint.id, params: requestSample(endpoint, "rest") });
+    const paths = restPaths(service.name, endpoint.id, endpoint);
+    const body = JSON.stringify(requestSample(endpoint, "rest"));
     return `import json, os, time, requests
 
 # 业务方在首次提交前生成并保存 UUID，断线恢复时复用
 task_id = os.environ["TASK_ID"]
-url = "${origin}/v1/tasks/" + task_id
+submit_url = "${origin}${paths.submit}".replace("{task_id}", task_id)
+status_url = "${origin}${paths.status}".replace("{task_id}", task_id)
 headers = {"Authorization": "Bearer " + os.environ["PYSCRIPTS_API_TOKEN"]}
 body = json.loads(r'''${body}''')
-response = requests.put(url, headers=headers, json=body, timeout=50)
+response = requests.put(submit_url, headers=headers, json=body, timeout=50)
 response.raise_for_status()
 info = response.json()
-${polling}
-    response = requests.get(url, headers=headers, timeout=10)
+while info["status"] in ("ACCEPTED", "RUNNING"):
+    time.sleep(info["retry_after_ms"] / 1000)
+    response = requests.get(status_url, headers=headers, timeout=10)
     response.raise_for_status()
     info = response.json()
 if "REST" in info["available_formats"]:
-    response = requests.get(url + "/result", headers=headers, timeout=10)
+    response = requests.get("${origin}" + info["result_url"], headers=headers, timeout=10)
     response.raise_for_status()
     print(response.json())
 else:

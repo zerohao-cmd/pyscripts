@@ -471,6 +471,14 @@ gRPC 从服务详情下载 Proto、生成对应语言的 Stub，附加
 6. 未配置 S3 时，新 ID 注册返回 503 或 UNAVAILABLE。执行后存储失败仅重试结果写入，连续失败时记录 `RESULT_STORAGE_FAILED` 并暂停新注册 15 秒。该限制不影响同步接口和状态查询。同步调用若需从 S3 下载业务制品仍依赖原存储。不要仅凭健康检查判断 S3 可写。
 7. 检查首页的资源等待、最近派发、在途核查、清理与待核查数量。后台每 15 秒检查超期记录。遇到 `OUTCOME_UNKNOWN` 时按 ID 核对 Ray 及业务系统，确认结束后通过管理端或 `POST /admin/tasks/{task_id}/reconcile` 解除保护。确认不会改写业务结果或重跑任务。
 
+#### 按 Endpoint 注册 REST 任务
+
+已运行任务表版本 2 的环境只需更新网关和随镜像发布的 Web 静态资源。无需为路径调整迁移数据库或重新发布业务服务。
+先更新网关，再让客户端切换到新路径。检查 `GET /v1/catalog` 中 REST 接口的
+`rest_submit_path`、`rest_status_path`、`rest_result_path`，并核对 `GET /v1/openapi.json` 的业务类型。
+旧注册和取结果 URL 仍可使用。联调步骤见[REST 异步调用](../USER_GUIDE.md#rest-异步)。
+同步和异步指南分别位于 `/api-docs/rest`、`/api-docs/rest/async`、`/api-docs/grpc`、`/api-docs/grpc/async`。
+
 #### 异步任务兼容回退
 
 - 保留数据库和保护触发器。将新版镜像的 Uvicorn 应用入口改为 `pyscripts.rollback:app`，保留监听地址、端口和单进程参数。它拒绝新任务 ID，保留原 ID 补交、查询、取结果及清理。同步 REST 恢复原字段集合。只需严格旧响应时也可设置 `PYSCRIPTS_SYNC_REST_TASK_ID=false`。

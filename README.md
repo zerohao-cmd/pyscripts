@@ -595,9 +595,24 @@ leases and Compute Task invocation snapshots to finish.
 
 ### Asynchronous tasks and result delivery
 
-A client saves its UUID before submitting a task. Use `PUT /v1/tasks/{task_id}`,
-`GET /v1/tasks/{task_id}` and `GET /v1/tasks/{task_id}/result` with the same API
-token. The generated gRPC task stub accepts the UUID as `pyscripts-task-id`
+Save a UUID before submitting an asynchronous task. Keep the same API Token
+throughout the operation. Each REST endpoint supports these calls.
+
+| Operation | Method and path | Body or response |
+| --- | --- | --- |
+| Synchronous invocation | `POST /v1/services/{service_name}/{endpoint_id}` | Flat JSON arguments → execution result |
+| Register | `PUT /v1/services/{service_name}/{endpoint_id}/{task_id}` | Same arguments → TaskInfo |
+| Poll | `GET /v1/tasks/{task_id}` | TaskInfo with relative `status_url` and `result_url` |
+| Read | `GET /v1/services/{service_name}/{endpoint_id}/{task_id}/result` | Same response schema as the synchronous invocation |
+
+The original `PUT /v1/tasks/{task_id}` still accepts `{service, endpoint, params}`.
+Both routes share the same idempotency record. The original
+`GET /v1/tasks/{task_id}/result` still returns the stored response verbatim.
+Use `GET /v1/openapi.json` to generate clients for active REST endpoints.
+The Web guides cover `/api-docs/rest`, `/api-docs/rest/async`,
+`/api-docs/grpc` and `/api-docs/grpc/async`.
+
+The generated gRPC task stub accepts the UUID as `pyscripts-task-id`
 metadata. Download the additional bundle from `task_proto_bundle_url` in
 `/v1/catalog`. Both transports share the same registration, execution snapshot
 and ID. Existing synchronous methods generate their own UUID and retain the

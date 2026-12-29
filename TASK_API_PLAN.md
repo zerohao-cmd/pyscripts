@@ -12,9 +12,9 @@
 
 | 操作 | REST | gRPC，以 `demo.add` 为例 |
 | --- | --- | --- |
-| 注册任务 | `PUT /v1/tasks/{task_id}` | `DemoTasks.SubmitAdd(AddRequest) → TaskInfo`，ID 放在 metadata |
+| 注册任务 | `PUT /v1/services/{service_name}/{endpoint_id}/{task_id}` | `DemoTasks.SubmitAdd(AddRequest) → TaskInfo`，ID 放在 metadata |
 | 查询状态 | `GET /v1/tasks/{task_id}` | `TaskService.GetTaskStatus(TaskRef) → TaskInfo` |
-| 获取结果 | `GET /v1/tasks/{task_id}/result` | `DemoTasks.GetAddResult(TaskRef) → AddResponse` |
+| 获取结果 | `GET /v1/services/{service_name}/{endpoint_id}/{task_id}/result` | `DemoTasks.GetAddResult(TaskRef) → AddResponse` |
 
 保留现有 `POST /v1/services/{service_name}/{endpoint_id}` 和同步业务 RPC 的签名及取消语义。同步 REST 默认新增等值的 `task_id` 和可空的 `error_detail`，严格旧模型可设 `PYSCRIPTS_SYNC_REST_TASK_ID=false`，同步 gRPC 增加 `pyscripts-task-id` 尾部 metadata。新任务接口独立启用。Hook、`remote_call()` 和业务函数参数不变。`IOType.Rest`、`IOType.Grpc` 仍决定公开渠道，仅声明 `Inner` 或 `Service` 的端点不能直接注册。此轮不增加取消、主动重跑、流式日志或进度百分比。
 
@@ -36,14 +36,14 @@
 
 ### 2.1 REST
 
-三项操作都传 `Authorization: Bearer <token>`。注册时平台 ID 只出现在路径，业务字段保持在 `params` 内。以下请求提交一次加法任务。
+三项操作都传 `Authorization: Bearer <token>`。注册时平台 ID 只出现在路径，请求体与同一接口的同步 POST 完全一致，所有业务字段直接放在顶层。以下请求提交一次加法任务。
 
 ```http
-PUT /v1/tasks/01942ed5-3b82-7000-8000-123456789abc HTTP/1.1
+PUT /v1/services/demo/add/01942ed5-3b82-7000-8000-123456789abc HTTP/1.1
 Authorization: Bearer <token>
 Content-Type: application/json
 
-{"service":"demo","endpoint":"add","params":{"a":1,"b":2}}
+{"a":1,"b":2}
 ```
 
 首次提交在登记事务完成且 Ray Router 已确认接收后返回 `201 Created`，`Location` 指向状态 URL。重复提交返回 `200 OK` 和当前状态，可能已经完成。查询状态也返回 `200 OK`。状态查询只读元数据，不拉取参数、日志和大结果。以下示例为首次注册响应。
@@ -55,6 +55,8 @@ Content-Type: application/json
   "endpoint": "add",
   "revision": "r102",
   "transport": "REST",
+  "status_url": "/v1/tasks/01942ed5-3b82-7000-8000-123456789abc",
+  "result_url": "/v1/services/demo/add/01942ed5-3b82-7000-8000-123456789abc/result",
   "status": "RUNNING",
   "created_at": "2026-01-01T10:00:00Z",
   "started_at": "2026-01-01T10:00:01Z",
@@ -71,13 +73,14 @@ Content-Type: application/json
 }
 ```
 
-时间使用 UTC。终态后给出去重截止时间。有结果时还会给出结果保留截止时间和可读格式，例如 `["REST", "GRPC"]`。无 gRPC 契约时，相应字段为空。查询结果可重复调用，读取不消费结果。REST 结果保留现有业务字段及日志结构。
+时间使用 UTC。终态后给出去重截止时间。有结果时还会给出结果保留截止时间和可读格式，例如 `["REST", "GRPC"]`。无 gRPC 契约时，相应字段为空。查询结果可重复调用，读取不消费结果。REST 状态响应新增相对路径 `status_url` 和 `result_url`，后者在没有已知 REST 通道时为 null。gRPC TaskInfo 保持原协议。
+
+`GET /v1/services/{service_name}/{endpoint_id}/{task_id}/result` 在读取对象前校验原 Token、服务名和接口名。错配返回 `404 TASK_NOT_FOUND`。读取依据注册时的快照和已生成结果，服务停用、新版变更响应类型或移除接口不影响旧任务取结果。服务被删除后按原策略保留去重记录并返回 `410 TASK_DELETED`。新入口的结果与同步 POST 共用响应模型，包括严格兼容模式。
 
 ```json
 {
   "task_id": "01942ed5-3b82-7000-8000-123456789abc",
   "service": "demo",
-  "endpoint": "add",
   "revision": "r102",
   "status": "SUCCEEDED",
   "request_id": "01942ed5-3b82-7000-8000-123456789abc",
@@ -89,6 +92,12 @@ Content-Type: application/json
   "logs_truncated": false
 }
 ```
+
+旧入口 `PUT /v1/tasks/{task_id}` 继续使用 `{"service":"demo","endpoint":"add","params":{"a":1,"b":2}}`。
+旧 `GET /v1/tasks/{task_id}/result` 原样返回保存的数据，包含旧版 `endpoint` 字段。接口路径决定解析方式，平台不猜测业务字段含义。两个入口在同一服务和接口下使用相同的参数规范化、请求摘要、登记事务和去重判断。
+
+`GET /v1/catalog` 保留 `rest_task_path`，新增 `rest_submit_path`、`rest_status_path`、`rest_result_path`。
+`GET /v1/openapi.json` 按当前活动版本提供独立 REST Schema，POST 与 PUT 复用请求类型，POST 和 GET 结果复用响应类型。旧的通用 `/openapi.json` 以及 gRPC 契约保持可用。
 
 ### 2.2 gRPC
 
@@ -285,4 +294,4 @@ sequenceDiagram
 | S3 未配置、连续写入失败、部分删除失败、过期及撤销 Token | 保护同步入口，结果不越权读取，不因存储失败重新执行 |
 | 管理端检索、核查、监控和清理 | 能定位超过首屏的待核查任务，确认可审计，异常清理不阻塞状态检查 |
 
-回归覆盖见 [任务测试](tests/test_tasks.py)、[升级和故障测试](tests/test_task_upgrade.py) 与 [Router 测试](tests/test_service_router.py)。生产升级前先备份并排空旧网关，使用单副本和 Recreate。详见[升级与兼容回退](deploy/README.md#异步任务升级)和 [CodeConfig](deploy/CODECONFIG.md#异步任务)。
+回归覆盖见 [REST 新旧路径测试](tests/test_rest_task_routes.py)、[任务测试](tests/test_tasks.py)、[升级和故障测试](tests/test_task_upgrade.py) 与 [Router 测试](tests/test_service_router.py)。生产升级前先备份并排空旧网关，使用单副本和 Recreate。详见[升级与兼容回退](deploy/README.md#异步任务升级)和 [CodeConfig](deploy/CODECONFIG.md#异步任务)。

@@ -200,10 +200,16 @@ class TaskService:
         async with self.factory() as session:
             return await self._lookup(session, owner, task_id)
 
-    async def get_result(self, owner, task_id, method=None):
+    async def get_result(
+        self, owner, task_id, method=None, *, rest_target: tuple[str, str] | None = None
+    ):
         kind = "GRPC" if method else "REST"
         async with self.factory() as session:
             status = await self._lookup(session, owner, task_id)
+            # Match the original invocation before revealing state or reading S3.
+            # Resolving the current endpoint would break reads after a release.
+            if rest_target is not None and rest_target != (status.service, status.endpoint):
+                raise TaskError(404, "TASK_NOT_FOUND")
             if method and method != status.grpc_result_method:
                 raise TaskError(409, "RESULT_FORMAT_MISMATCH")
             if not status.finished_at:

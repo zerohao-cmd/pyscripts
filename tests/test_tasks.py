@@ -395,7 +395,14 @@ def test_task_api_ray_and_generated_stubs(tmp_path, monkeypatch):
                                 grpc_response.execution.logs[0].content
                                 == "hidden stdout\n"
                             )
+                            scoped = f"/v1/services/jobs/{name.lower()}/{key}"
+                            assert info["result_url"] == scoped + "/result"
+                            retry = client.put(scoped, headers=headers, json=body["params"])
+                            assert retry.status_code == (409 if protocol == "grpc" else 200)
                             rest = client.get(url + "/result", headers=headers).json()
+                            assert client.get(info["result_url"], headers=headers).json() == {
+                                k: v for k, v in rest.items() if k != "endpoint"
+                            }
                             assert rest["logs"] and rest["task_id"] == key
                             if value < 0:
                                 assert "ValueError" in rest["error_detail"]
@@ -736,7 +743,8 @@ async def test_private_object_journal_and_checksum(tmp_path):
         await engine.dispose()
 
 
-async def test_lost_registration_replies_on_real_sockets(tmp_path, monkeypatch):
+@pytest.mark.parametrize("use_endpoint_path", [False, True])
+async def test_lost_registration_replies_on_real_sockets(tmp_path, monkeypatch, use_endpoint_path):
     """Disconnect after the commit but before either transport can reply."""
     import json
     import socket
@@ -795,10 +803,10 @@ async def test_lost_registration_replies_on_real_sockets(tmp_path, monkeypatch):
             app.state.profile_scheduler = Counter()
             enable_storage(app)
             key = str(uuid.uuid4())
-            path = "/v1/tasks/" + key
-            body = json.dumps(
-                {"service": "jobs", "endpoint": "add", "params": {"value": 3}}
-            )
+            path = ("/v1/services/jobs/add/" if use_endpoint_path else "/v1/tasks/") + key
+            params = {"value": 3}
+            wrapped = {"service": "jobs", "endpoint": "add", "params": params}
+            body = json.dumps(params if use_endpoint_path else wrapped)
             _, writer = await asyncio.open_connection("127.0.0.1", port)
             writer.write(
                 (
@@ -814,7 +822,9 @@ async def test_lost_registration_replies_on_real_sockets(tmp_path, monkeypatch):
             async with httpx.AsyncClient(
                 base_url=f"http://127.0.0.1:{port}", headers=auth
             ) as client:
+                assert (await client.get("/v1/tasks/" + key)).json()["task_id"] == key
                 assert (await client.put(path, content=body)).status_code == 200
+                assert (await client.put("/v1/tasks/" + key, json=wrapped)).status_code == 200
                 grpc_id = str(uuid.uuid4())
                 async with grpc.aio.insecure_channel(
                     f"127.0.0.1:{app.state.grpc_gateway.bound_port}"

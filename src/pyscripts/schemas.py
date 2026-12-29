@@ -862,6 +862,9 @@ class PublicEndpointResponse(BaseModel):
     grpc_submit_method: str | None = None
     grpc_result_method: str | None = None
     rest_task_path: str | None = None
+    rest_submit_path: str | None = None
+    rest_status_path: str | None = None
+    rest_result_path: str | None = None
 
 
 class PublicServiceResponse(BaseModel):

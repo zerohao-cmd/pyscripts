@@ -795,6 +795,9 @@ def test_lost_ray_dispatch_ack_is_unknown_and_not_replayed(console, monkeypatch)
     info = client.get(url, headers=auth).json()
     assert info["status"] == "FAILED" and info["error_code"] == "OUTCOME_UNKNOWN"
     assert client.put(url, headers=auth, json=body).json() == info
+    scoped = "/v1/services/jobs/add/" + key
+    assert client.put(scoped, headers=auth, json=body["params"]).json() == info
+    assert client.get(scoped + "/result", headers=auth).json()["error_code"] == "OUTCOME_UNKNOWN"
     assert client.get("/admin/invocations?task_id=" + key).json()[0][
         "needs_reconciliation"
     ]

@@ -108,7 +108,6 @@ from pyscripts.schemas import (
     InvocationListItemResponse,
     InvocationLogResponse,
     InvocationResponse,
-    LegacyInvocationResponse,
     PublicEndpointResponse,
     PublicServiceResponse,
     ResolvedRevisionRequest,
@@ -131,6 +130,7 @@ from pyscripts.storage import (
 )
 from pyscripts.tasks import rest as task_routes
 from pyscripts.tasks.dispatcher import TaskDispatcher
+from pyscripts.tasks.openapi import business_openapi
 from pyscripts.tasks.service import TaskService
 
 
@@ -261,7 +261,7 @@ def create_app(
             await engine.dispose()
 
     app = FastAPI(title="pyscripts", version="0.1.0", lifespan=lifespan)
-    app.include_router(task_routes.router)
+    task_routes.install(app, app_settings.sync_rest_task_id)
     config_api.install(app)
     app.include_router(service_calls.router)
     app.include_router(monitoring.router)
@@ -1768,6 +1768,12 @@ def create_app(
             ),
         )
 
+    @app.get("/v1/openapi.json", include_in_schema=False)
+    async def rest_contract(session: SessionDependency):
+        """Generate a client contract from the current REST manifests only."""
+        targets = await PlatformRepository(session).list_active_endpoints()
+        return business_openapi(targets, app_settings.sync_rest_task_id)
+
     @app.get("/v1/catalog", response_model=list[PublicServiceResponse])
     async def public_api_catalog(
         request: Request,
@@ -1799,7 +1805,7 @@ def create_app(
                 ),
             )
             rest_path = (
-                f"/v1/services/{target.service_name}/{target.endpoint_id}"
+                task_routes.endpoint_path(target.service_name, target.endpoint_id)
                 if "rest" in endpoint.io_type
                 else None
             )
@@ -1820,7 +1826,10 @@ def create_app(
                     parameters=endpoint.parameters,
                     response_schema=endpoint.response_schema,
                     rest_path=rest_path,
-                    rest_task_path="/v1/tasks/{task_id}" if rest_path else None,
+                    rest_task_path=task_routes.STATUS_PATH if rest_path else None,
+                    rest_submit_path=rest_path + "/{task_id}" if rest_path else None,
+                    rest_status_path=task_routes.STATUS_PATH if rest_path else None,
+                    rest_result_path=rest_path + "/{task_id}/result" if rest_path else None,
                     grpc_submit_method=submit,
                     grpc_result_method=result,
                     grpc_service=grpc_service,
@@ -1958,10 +1967,8 @@ def create_app(
         })
 
     @app.post(
-        "/v1/services/{service_name}/{endpoint_id}",
-        response_model=(
-            InvocationResponse if app_settings.sync_rest_task_id else LegacyInvocationResponse
-        ),
+        task_routes.SERVICE_PATH,
+        response_model=task_routes.response_model(app_settings.sync_rest_task_id),
     )
     async def invoke(
         request: Request,
@@ -2076,6 +2083,10 @@ def create_app(
         @app.get("/api-docs/rest/", include_in_schema=False)
         @app.get("/api-docs/grpc", include_in_schema=False)
         @app.get("/api-docs/grpc/", include_in_schema=False)
+        @app.get("/api-docs/rest/async", include_in_schema=False)
+        @app.get("/api-docs/rest/async/", include_in_schema=False)
+        @app.get("/api-docs/grpc/async", include_in_schema=False)
+        @app.get("/api-docs/grpc/async/", include_in_schema=False)
         @app.get("/api-docs/types", include_in_schema=False)
         @app.get("/api-docs/types/", include_in_schema=False)
         async def ui_page() -> FileResponse:

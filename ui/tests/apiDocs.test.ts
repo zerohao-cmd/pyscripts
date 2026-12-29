@@ -1,7 +1,8 @@
+import { docLink, docPages, restPaths } from "../src/apiRoutes";
 import { describe, expect, test } from "bun:test";
 import {
   demoEndpoint, demoService, emptyArrowStream,
-  taskSample, requestSample, responseSample, sampleValue, schemaRows, typeMappings, protocolType,
+  restCommand, taskInfoSample, taskSample, requestSample, responseSample, sampleValue, schemaRows, typeMappings, protocolType,
 } from "../src/apiDocExamples";
 
 const structured = {
@@ -17,12 +18,41 @@ describe("API documentation examples", () => {
     const rest = taskSample(demoService, demoEndpoint, "rest", "http://localhost");
     expect(rest).toContain('os.environ["TASK_ID"]');
     expect(rest).toContain('http://localhost/v1/tasks/');
-    expect(rest).toContain('"params":{"x":1,"y":1}');
+    expect(rest).toContain("http://localhost/v1/services/example/add/{task_id}");
+    expect(rest).toContain('{"x":1,"y":1}');
+    expect(rest).not.toContain('"params":');
+    expect(rest).toContain('info["result_url"]');
     const grpc = taskSample(demoService, demoEndpoint, "grpc", "");
     expect(grpc).toContain("jobs.SubmitAdd(");
     expect(grpc).toContain("control.GetTaskStatus(");
     expect(grpc).toContain("jobs.GetAddResult(");
     expect(grpc).toContain("pyscripts-task-id");
+  });
+  test("docs separate protocols and modes and preserve deep links", () => {
+    expect(docPages.map(x => x.path)).toEqual([
+      "/api-docs/rest", "/api-docs/rest/async", "/api-docs/grpc", "/api-docs/grpc/async", "/api-docs/types",
+    ]);
+    expect(docLink("/api-docs/rest/async", "my-service", "call_it")).toBe(
+      "/api-docs/rest/async?service=my-service&endpoint=call_it",
+    );
+  });
+  test("POST and PUT share flat data even with envelope-like parameter names", () => {
+    const endpoint = { ...demoEndpoint, parameters: {
+      params: { type: "Int64" }, service: { type: "String" }, task_id: { type: "Int64" },
+    } };
+    const cmd = (op: "sync" | "submit" | "status" | "result") => restCommand(demoService, endpoint, "http://host", op);
+    expect(cmd("sync")).toContain('POST "http://host/v1/services/example/add"');
+    expect(cmd("submit")).toContain('PUT "http://host/v1/services/example/add/${TASK_ID:?}"');
+    expect(cmd("submit").split("--data ")[1]).toBe(cmd("sync").split("--data ")[1]);
+    expect(cmd("submit")).toContain('{"params":1,"service":"example","task_id":1}');
+    expect(cmd("status")).toContain('GET "http://host/v1/tasks/${TASK_ID:?}"');
+    expect(cmd("result")).toContain('GET "http://host/v1/services/example/add/${TASK_ID:?}/result"');
+    expect(cmd("result")).not.toContain("--data");
+    const info = taskInfoSample(demoService, endpoint, "rest", true);
+    expect(info.result_url).toBe("/v1/services/example/add/" + info.task_id + "/result");
+    expect(info.status_url).toBe("/v1/tasks/" + info.task_id);
+    expect(taskInfoSample(demoService, endpoint, "grpc", false)).not.toHaveProperty("status_url");
+    expect(restPaths("jobs", "add", { ...endpoint, rest_submit_path: "/custom/{task_id}" }).submit).toBe("/custom/{task_id}");
   });
   test("REST uses flat parameters, including empty requests", () => {
     expect(requestSample(demoEndpoint, "rest")).toEqual({ x: 1, y: 1 });

@@ -245,7 +245,18 @@ Webhook 接受通知不代表发布成功，后台失败需要运维查看控制
 调用者先打开平台 `/api-docs`，选择服务查看参数、返回结构、REST 路径和 gRPC 信息。
 文档可公开查看，**执行接口仍需要 Token**。公共调用地址由部署人员提供，不是 Ray Client 地址。
 
-### REST
+| 调用方式 | Web 文档 | 使用场景 |
+| --- | --- | --- |
+| REST 同步 | `/api-docs/rest` | POST 直接返回执行结果 |
+| REST 异步 | `/api-docs/rest/async` | PUT 登记，GET 查询和取结果 |
+| gRPC 同步 | `/api-docs/grpc` | 使用原业务 RPC |
+| gRPC 异步 | `/api-docs/grpc/async` | 使用任务 Proto 和原业务请求类型 |
+
+管理端展开服务的 Endpoint，可直接跳转到相应文档。文档链接支持 `?service=demo&endpoint=add`。
+客户端生成工具可读取 `GET /v1/openapi.json`。该公开文档随活动版本更新，只包含 REST 业务接口和全局状态接口。
+`GET /openapi.json` 继续描述网关的通用路由和管理接口。
+
+### REST 同步
 
 本例请求体为 `{"a":1,"b":2}`，键直接对应函数参数，不加 `params` 包装，也不加入 `pyscripts_token`。
 在 Bash 中交互输入 Token 后调用；把地址替换为实际入口：
@@ -272,7 +283,7 @@ unset PYSCRIPTS_TEST_TOKEN
 业务异常可以以 HTTP 200 和 `status="FAILED"` 返回，不能只检查 HTTP 状态码。
 认证、调度或超时等错误则可能返回非 2xx 和 `detail`。请求必须是 JSON 对象，不要二次编码成字符串。
 
-### gRPC
+### gRPC 同步
 
 1. 从公开文档或服务详情点击“下载 Proto”，解压到客户端目录 `proto/`。
 2. 使用所需语言的工具生成客户端。平台只提供 Proto，不提供 SDK 安装包。
@@ -317,20 +328,65 @@ Struct 返回值的业务字段直接位于 Response 中，不统一包成 `resu
 
 | 操作 | REST | gRPC 示例 |
 | --- | --- | --- |
-| 注册 | `PUT /v1/tasks/{task_id}` | `DemoTasks.SubmitAdd(AddRequest)` |
+| 注册 | `PUT /v1/services/{service_name}/{endpoint_id}/{task_id}` | `DemoTasks.SubmitAdd(AddRequest)` |
 | 查询 | `GET /v1/tasks/{task_id}` | `TaskService.GetTaskStatus(TaskRef)` |
-| 取结果 | `GET /v1/tasks/{task_id}/result` | `DemoTasks.GetAddResult(TaskRef)` |
+| 取结果 | `GET /v1/services/{service_name}/{endpoint_id}/{task_id}/result` | `DemoTasks.GetAddResult(TaskRef)` |
 
-REST 的注册体将业务参数放进 `params`。下例的 `TASK_ID` 来自已保存的业务记录。
+### REST 异步
+
+#### 1. PUT 注册任务
+
+将保存的 UUID 放在路径中。请求体与该接口同步 POST 相同，无参数时传 `{}`。
+如果业务函数有名为 `task_id`、`service`、`endpoint` 或 `params` 的参数，按原名放在 JSON 顶层。
 
 ```bash
-url="http://127.0.0.1:8000/v1/tasks/${TASK_ID:?需要已保存的任务 UUID}"
+base="http://127.0.0.1:8000"
+id="${TASK_ID:?需要已保存的任务 UUID}"
+task="$base/v1/services/demo/add/$id"
 auth="Authorization: Bearer ${PYSCRIPTS_TEST_TOKEN:?缺少 API Token}"
-curl -i -X PUT "$url" -H "$auth" -H 'Content-Type: application/json' \
-  --data '{"service":"demo","endpoint":"add","params":{"a":1,"b":2}}'
-curl -sS "$url" -H "$auth"
-curl -i "$url/result" -H "$auth"
+curl -i -X PUT "$task" -H "$auth" -H 'Content-Type: application/json' \
+  --data '{"a":1,"b":2}'
 ```
+
+首次返回 `201`，相同请求重交返回 `200`。两者都返回 TaskInfo，响应头 `Location` 指向查询地址。
+下面只列出轮询需要的部分字段。
+
+```json
+{
+  "task_id": "01942ed5-3b82-7000-8000-123456789abc",
+  "status": "RUNNING",
+  "status_url": "/v1/tasks/01942ed5-3b82-7000-8000-123456789abc",
+  "result_url": "/v1/services/demo/add/01942ed5-3b82-7000-8000-123456789abc/result",
+  "available_formats": [],
+  "retry_after_ms": 1000
+}
+```
+
+#### 2. GET 查询状态
+
+```bash
+curl -i "$base/v1/tasks/$id" -H "$auth"
+```
+
+状态响应仅包含元数据。按 `retry_after_ms` 等待并轮询，直到任务到达终态。即使注册响应丢失，只要有原 ID 和原 Token，仍可通过这里找回 `result_url`。REST 链接是相对于网关根地址的路径。只有 `available_formats` 包含 `REST` 才能读取 REST 结果。
+
+#### 3. GET 获取结果
+
+```bash
+curl -i "$task/result" -H "$auth"
+```
+
+`200` 返回与同步 POST 相同的执行结果结构，业务失败时请检查 `status`、`error` 和日志。
+服务升级、停用或新版移除接口后，使用原服务名和接口名读取登记时的结果。服务被管理员删除后返回 `410 TASK_DELETED`。
+尚未就绪返回 `202 RESULT_NOT_READY`，结果过期返回 `410 RESULT_EXPIRED`，Token 归属或目标接口不符返回 `404 TASK_NOT_FOUND`。
+
+#### 旧调用兼容
+
+旧注册接口 `PUT /v1/tasks/{task_id}` 继续接受 `{"service":"demo","endpoint":"add","params":{"a":1,"b":2}}`。
+原 `GET /v1/tasks/{task_id}/result` 保留原始响应及其 `endpoint` 字段，两套路径共享幂等记录，切换入口无需生成新 ID。
+目录中的 `rest_task_path` 保持原义。新客户端使用 `rest_path`、`rest_submit_path`、`rest_status_path`、`rest_result_path`。
+
+### gRPC 异步
 
 在 Web 的 gRPC 文档中下载任务 Proto 包，或读取 `GET /v1/catalog` 的 `task_proto_bundle_url`。解压后在根目录用 `python -m grpc_tools.protoc -I. --python_out=. --grpc_python_out=. $(find . -name '*.proto')` 生成 Python Stub。按压缩包内路径导入 `service_pb2` 和 `task_api_pb2_grpc`，公共类型从 `pyscripts_tasks.v1` 导入。已有同步客户端请保留旧 Proto 的字段编号。
 
@@ -356,6 +412,8 @@ if "GRPC" in info.available_formats:
 else:
     print(info.error_code, info.format_errors)
 ```
+
+### 两种协议的重试和异常处理
 
 - 网关保存请求摘要与执行版本，直接把参数交给 Ray。Ray 确认接收后首次注册返回 HTTP 201。网关不会持久化请求参数，重启后也不会恢复排队或重跑。响应丢失时先查原 ID，若尚未找到可用原 ID 和原请求补交。相同请求返回 200 和当前状态，gRPC 两种情况均返回 TaskInfo。REST 忽略对象键顺序，gRPC 需保持提交方法和请求字节一致。改参数、目标或协议补交会触发 `TASK_ID_CONFLICT`。
 - `ACCEPTED` 和 `RUNNING` 期间可按 `retry_after_ms` 轮询。客户端超时或断线不会取消已登记任务。尚未就绪时取结果返回 HTTP 202 或 gRPC `FAILED_PRECONDITION`。终态按 `available_formats` 取结果，双协议接口支持交叉读取，记得检查业务状态。
