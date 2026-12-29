@@ -2077,21 +2077,23 @@ def create_app(
     if app_settings.serve_ui and ui_dist.is_dir():
         @app.get("/", include_in_schema=False)
         @app.get("/index.html", include_in_schema=False)
-        @app.get("/api-docs", include_in_schema=False)
-        @app.get("/api-docs/", include_in_schema=False)
-        @app.get("/api-docs/rest", include_in_schema=False)
-        @app.get("/api-docs/rest/", include_in_schema=False)
-        @app.get("/api-docs/grpc", include_in_schema=False)
-        @app.get("/api-docs/grpc/", include_in_schema=False)
-        @app.get("/api-docs/rest/async", include_in_schema=False)
-        @app.get("/api-docs/rest/async/", include_in_schema=False)
-        @app.get("/api-docs/grpc/async", include_in_schema=False)
-        @app.get("/api-docs/grpc/async/", include_in_schema=False)
-        @app.get("/api-docs/types", include_in_schema=False)
-        @app.get("/api-docs/types/", include_in_schema=False)
         async def ui_page() -> FileResponse:
             # Revalidate the HTML entry point so deployments load the new hashed assets.
             return FileResponse(ui_dist / "index.html", headers={"Cache-Control": "no-cache"})
+
+        # Preserve the original entry points and allow direct chapter links.
+        for chapter in (
+            "", "/rest", "/rest/async", "/grpc", "/grpc/async", "/types",
+            "/hook", "/hook/project", "/hook/decorator", "/hook/data-types",
+            "/hook/execution", "/hook/config", "/hook/remote-call",
+            "/hook/service-call", "/hook/resources", "/hook/testing",
+            "/hook/examples", "/hook/faq", "/reference/errors",
+            "/reference/compatibility",
+        ):
+            for suffix in ("", "/"):
+                app.add_api_route(
+                    f"/api-docs{chapter}{suffix}", ui_page, methods=["GET"], include_in_schema=False
+                )
 
         app.mount("/", StaticFiles(directory=ui_dist, html=True), name="ui")
 

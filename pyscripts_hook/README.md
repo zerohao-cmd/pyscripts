@@ -1,5 +1,8 @@
 # pyscripts-hook
 
+中文教程见 [Hook SDK 开发教程与完整项目](../docs/README.md)。部署后可从网关的
+`/api-docs/hook` 阅读，并在 `/api-docs/hook/examples` 下载带本地测试的项目。
+
 `pyscripts-hook` marks Python functions as pyscripts endpoints. An `async def`
 function is classified as an IO endpoint; a normal `def` function is classified
 as a Compute endpoint.
@@ -178,8 +181,9 @@ A service call requires a runtime backend, including in local tests. A test
 adapter can implement the existing `remote_call` method plus an async
 `call_service(name, endpoint, args, kwargs)` method. Catch `ServiceCallError`
 at the call site and inspect its `code`. Each downstream service uses its own
-pinned release and configuration. Child logs are available to administrators
-on the root invocation. See the [example](../USER_GUIDE.md#跨服务调用).
+pinned release and configuration. Administrators can inspect child call
+metadata on the root invocation. Child output and exception details stay
+private to the downstream service. See the [example](../USER_GUIDE.md#跨服务调用).
 
 ## Date, time, and Arrow Table values
 

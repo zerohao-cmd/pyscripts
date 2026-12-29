@@ -1,0 +1,10 @@
+[project]
+name = "math-core"
+version = "1.0.0"
+requires-python = ">=3.12,<3.13"
+dependencies = ["pyscripts-hook>=0.2.3,<0.3"]
+
+[tool.pyscript]
+spec_version = 2
+runtime = "default"
+module = "main"

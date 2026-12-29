@@ -5,6 +5,8 @@ WORKDIR /build/ui
 COPY ui/package.json ui/bun.lock ./
 RUN bun install --frozen-lockfile
 COPY ui/ ./
+COPY docs/ /build/docs/
+COPY pyscripts_hook/pyproject.toml /build/pyscripts_hook/pyproject.toml
 RUN bun run build
 
 FROM docker.io/library/python:3.12-slim-bookworm AS python-build

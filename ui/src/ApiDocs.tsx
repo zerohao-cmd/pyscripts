@@ -1,7 +1,11 @@
 import { createMemo, createSignal, For, onCleanup, onMount, Show, type Component } from "solid-js";
 
+import { articles } from "virtual:hook-docs";
+import { DocsLayout } from "./DocsLayout";
+import { HookDocs } from "./HookDocs";
+import { highlight } from "./highlight";
 import { api } from "./api";
-import { docLink, docPages, restPaths } from "./apiRoutes";
+import { docLink, restPaths } from "./apiRoutes";
 import { copyText } from "./clipboard";
 import { Icon } from "./icons";
 import type { PublicService } from "./types";
@@ -10,7 +14,7 @@ import {
   schemaRows, typeMappings, type Schema, type Transport,
 } from "./apiDocExamples";
 
-const CodeBlock: Component<{ title: string; code: string; language?: string }> = (props) => {
+const CodeBlock: Component<{ title: string; code: string; language: string }> = (props) => {
   const [copyState, setCopyState] = createSignal("");
   let codeElement: HTMLElement | undefined;
   let resetTimer: ReturnType<typeof setTimeout> | undefined;
@@ -34,7 +38,7 @@ const CodeBlock: Component<{ title: string; code: string; language?: string }> =
   };
   return <div class="api-code">
     <div class="api-code__bar"><span>{props.title}</span><div><small>{props.language}</small><button type="button" aria-label={`复制${props.title}`} onClick={() => void copy()}><Icon name={copyState() === "已复制" ? "check" : "copy"} size={14} /><span aria-live="polite">{copyState() || "复制"}</span></button></div></div>
-    <pre tabIndex={0}><code ref={codeElement}>{props.code}</code></pre>
+    <pre tabIndex={0}><code ref={codeElement} innerHTML={highlight(props.code, props.language)} /></pre>
   </div>;
 };
 
@@ -58,6 +62,8 @@ const executionFields = [
 const ApiDocs: Component = () => {
   const url = new URL(window.location.href);
   const path = url.pathname.replace(/\/$/, "");
+  const article = articles.find(row => row.path === path);
+  if (article) return <HookDocs article={article} />;
   const isTypes = path === "/api-docs/types";
   const transport: Transport = path.startsWith("/api-docs/grpc") ? "grpc" : "rest";
   const isRest = transport === "rest";
@@ -115,32 +121,17 @@ const ApiDocs: Component = () => {
     finally { setDownloading(false); }
   };
 
-  return <div class="docs-shell">
-    <header class="docs-nav"><a class="brand" href="/api-docs/rest"><span class="brand__mark">PS</span><div><strong>pyscripts</strong><span>API reference</span></div></a><a class="button button--outline button--small" href="/">管理员登录</a></header>
-    <div class="api-docs-layout">
-      <aside class="api-docs-sidebar">
-        <span class="eyebrow">开发者文档</span>
-        <nav class="api-protocols" aria-label="API 文档">
-          <For each={docPages}>{page => <a href={link(page.path)} aria-current={page.path === activePage ? "page" : undefined}>
-            {page.title}<span>{page.detail}</span>
-          </a>}</For>
-        </nav>
-        <nav class="api-toc" aria-label="页内导航">
-          <Show when={isTypes} fallback={<>
-            <a href="#overview">接入与鉴权</a>
-            <a href="#endpoints">{isAsync ? "注册任务" : "请求参数"}</a>
-            <Show when={!isAsync}><a href="#result">返回结构</a></Show>
-            <Show when={isAsync}>
-              <a href="#status">查询状态</a><a href="#result">获取结果</a><a href="#tasks">完整调用示例</a>
-            </Show>
-            <a href="#errors">错误与执行状态</a>
-          </>}>
-            <a href="#types">完整类型映射</a><a href="#formats">值格式与边界</a>
-          </Show>
-        </nav>
-        <p class="api-sidebar-note">{isTypes ? "查看同一数据类型在不同协议中的表示和编码规则。" : <>文档随活动版本更新。<br />示例值请替换为业务数据。</>}</p>
-      </aside>
-      <main class="api-docs-content">
+  const toc = isTypes ? [
+    { id: "types", title: "完整类型映射" }, { id: "formats", title: "值格式与边界" },
+  ] : [
+    { id: "overview", title: "接入与鉴权" },
+    { id: "endpoints", title: isAsync ? "注册任务" : "请求参数" },
+    ...(isAsync ? [{ id: "status", title: "查询状态" }] : []),
+    { id: "result", title: isAsync ? "获取结果" : "返回结构" },
+    ...(isAsync ? [{ id: "tasks", title: "完整调用示例" }] : []),
+    { id: "errors", title: "错误与执行状态" },
+  ];
+  return <DocsLayout active={activePage} toc={toc} link={link} services={services()}>
         <Show when={isTypes} fallback={<>
         <section id="overview" class="api-section api-intro">
           <span class="eyebrow">API / {protocol}</span>
@@ -149,6 +140,7 @@ const ApiDocs: Component = () => {
             ? "先保存任务 UUID。注册成功后，使用同一个 API Token 查询进度并获取结果。请求中断后可凭原 ID 恢复查询。"
             : "一次请求直接返回业务结果、执行状态和日志。同步调用由网关生成 ID，重复调用可能再次执行。需要断线恢复时，请使用异步任务。"}</p>
           <div class="api-guide-links">
+            <a href={link("/api-docs/hook")}>编写第一个 Hook →</a>
             <a href={link("/api-docs/" + transport + (isAsync ? "" : "/async"))}>查看 {protocol} {isAsync ? "同步调用" : "异步任务"} →</a>
             <Show when={isRest}><a href="/v1/openapi.json" download="pyscripts-rest.openapi.json">下载 REST OpenAPI</a></Show>
           </div>
@@ -308,9 +300,7 @@ print(response.execution)`} />
           </section>
         </Show>
         <footer class="api-docs-footer">pyscripts API reference <a href={link("/api-docs/" + (isRest ? "grpc" : "rest") + (isAsync ? "/async" : ""))}>查看 {isRest ? "gRPC" : "REST"} {mode} →</a></footer>
-      </main>
-    </div>
-  </div>;
+  </DocsLayout>;
 };
 
 export default ApiDocs;

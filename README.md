@@ -8,6 +8,9 @@ into the same actor while retaining isolated Python module namespaces.
 [项目部署指南](./deploy/README.md)，脚本编写规则见
 [Hook 接入规范](./pyproject_interface.md)。
 
+编写新服务时，可以从 [Hook SDK 开发教程](./docs/README.md) 开始。
+网关的 `/api-docs/hook` 提供中文教程、可复制的代码和七个 [完整示例](./docs/examples/) 下载包，支持免登录阅读。
+
 ## Current vertical slice
 
 - Register a Git-backed service.

@@ -1,7 +1,6 @@
-import { Show, createSignal, onCleanup, onMount, type Component } from "solid-js";
+import { lazy, Show, createSignal, onCleanup, onMount, type Component } from "solid-js";
 
 import AdminConsole from "./App";
-import ApiDocs from "./ApiDocs";
 import { ApiError, api } from "./api";
 import { Icon } from "./icons";
 import type { AdminSession } from "./types";
@@ -33,6 +32,7 @@ const LoginPage: Component<{ notice: string; error: string; enabled: boolean }> 
           <a class="button button--primary" href="/auth/oidc/login">使用 Authentik 登录 <Icon name="chevron" size={16} /></a>
         </Show>
       </div>
+      <a class="auth-public-link" href="/api-docs/hook">Hook SDK 开发教程与示例 <Icon name="chevron" size={15} /></a>
       <a class="auth-public-link" href="/api-docs">无需登录，查看公开 API 文档 <Icon name="chevron" size={15} /></a>
     </section>
   </main>
@@ -114,6 +114,8 @@ const AdminGate: Component = () => {
     </Show>
   );
 };
+
+const ApiDocs = lazy(() => import("./ApiDocs"));
 
 const Root: Component = () => window.location.pathname.startsWith("/api-docs") ? <ApiDocs /> : <AdminGate />;
 

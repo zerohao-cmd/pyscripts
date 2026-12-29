@@ -1,8 +1,9 @@
+import { tutorialPlugin } from "./scripts/tutorial";
 import { defineConfig } from "vite";
 import solid from "vite-plugin-solid";
 
 export default defineConfig({
-  plugins: [solid()],
+  plugins: [solid(), tutorialPlugin()],
   server: {
     port: 5173,
     proxy: {

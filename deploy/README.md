@@ -479,6 +479,14 @@ gRPC 从服务详情下载 Proto、生成对应语言的 Stub，附加
 旧注册和取结果 URL 仍可使用。联调步骤见[REST 异步调用](../USER_GUIDE.md#rest-异步)。
 同步和异步指南分别位于 `/api-docs/rest`、`/api-docs/rest/async`、`/api-docs/grpc`、`/api-docs/grpc/async`。
 
+#### Hook 教程与示例
+
+网关的 Web 构建阶段从仓库根目录的 `docs/` 和 `pyscripts_hook/pyproject.toml` 读取教程、示例及 SDK 版本。
+和其他 Web 静态资源一起发布，无需数据库迁移、额外服务、CodeConfig 字段或重启 Ray。
+独立构建 Web 时请保留上述目录的相对位置。反向代理需转发 `/api-docs/` 下的子路径和 `/assets/examples/`。
+内容公开可读，示例只使用占位变量。部署后用未登录浏览器刷新 `/api-docs/hook/config`，
+再从 `/api-docs/hook/examples` 下载并解压 hello-world.zip，核对根目录中的 pyproject.toml 和 tests/test_main.py。
+
 #### 异步任务兼容回退
 
 - 保留数据库和保护触发器。将新版镜像的 Uvicorn 应用入口改为 `pyscripts.rollback:app`，保留监听地址、端口和单进程参数。它拒绝新任务 ID，保留原 ID 补交、查询、取结果及清理。同步 REST 恢复原字段集合。只需严格旧响应时也可设置 `PYSCRIPTS_SYNC_REST_TASK_ID=false`。

@@ -1,5 +1,7 @@
 # pyscripts Hook 接口定义规范
 
+初次编写服务可按 [Hook SDK 教程](./docs/README.md) 操作。网关的 `/api-docs/hook/examples` 提供完整项目下载。
+
 接口不再写在 `pyproject.toml` 中。业务函数通过轻量包
 `pyscripts-hook` 的 `@hook` 装饰器声明，平台在发布阶段导入指定模块并生成
 不可变 Endpoint Manifest、REST 路由和 Proto 契约。

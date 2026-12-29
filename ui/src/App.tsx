@@ -227,6 +227,7 @@ const CreateServiceModal: Component<{
         </div>
         <div class="banner">
           <strong>环境随代码版本管理</strong>
+          <a class="text-button" href="/api-docs/hook/project" target="_blank" rel="noopener">查看 Hook 项目结构与发布要求 ↗</a>
           <span>发布时从 pyproject.toml 读取逻辑环境标签，解析活动版本并校验 Python 与第三方依赖。</span>
         </div>
         <Show when={error()}><div class="form-error">{error()}</div></Show>
@@ -1233,6 +1234,7 @@ const AdminConsole: Component<{
               finally { setLoggingOut(false); }
             }}>退出</button>
           </div>
+          <a class="text-button" href="/api-docs/hook" target="_blank" rel="noopener">Hook SDK 教程 <Icon name="chevron" size={14} /></a>
           <a class="text-button" href="/api-docs">公开 API 文档 <Icon name="chevron" size={14} /></a>
         </div>
       </aside>

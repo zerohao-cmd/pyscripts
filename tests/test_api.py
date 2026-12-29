@@ -470,6 +470,10 @@ def test_ui_is_served_when_distribution_exists(tmp_path: Path) -> None:
     database = tmp_path / "ui.db"
     ui_dist = tmp_path / "ui-dist"
     ui_dist.mkdir()
+    downloads = ui_dist / "assets/examples"
+    downloads.mkdir(parents=True)
+    with zipfile.ZipFile(downloads / "hello-world.zip", "w") as archive:
+        archive.writestr("main.py", "# public example")
     (ui_dist / "index.html").write_text(
         "<!doctype html><title>pyscripts console</title>",
         encoding="utf-8",
@@ -485,11 +489,24 @@ def test_ui_is_served_when_distribution_exists(tmp_path: Path) -> None:
     )
 
     with TestClient(app) as client:
-        for path in ("/", "/index.html", "/api-docs", "/api-docs/", "/api-docs/rest", "/api-docs/rest/", "/api-docs/grpc", "/api-docs/grpc/", "/api-docs/rest/async", "/api-docs/rest/async/", "/api-docs/grpc/async", "/api-docs/grpc/async/", "/api-docs/types", "/api-docs/types/"):
+        docs = Path(__file__).resolve().parents[1] / "docs"
+        chapters = [
+            "/" + chapter.relative_to(docs).with_suffix("").as_posix().removesuffix("/index")
+            for section in ("hook", "reference")
+            for chapter in (docs / section).glob("*.md")
+        ]
+        assert len(chapters) == 14
+        routes = ["", "/rest", "/grpc", "/rest/async", "/grpc/async", "/types", *chapters]
+        paths = [f"/api-docs{part}{suffix}" for part in routes for suffix in ("", "/")]
+        for path in ("/", "/index.html", *paths):
             response = client.get(path)
             assert response.status_code == 200, path
             assert "pyscripts console" in response.text
             assert response.headers["cache-control"] == "no-cache", path
+        download = client.get("/assets/examples/hello-world.zip")
+        assert download.status_code == 200
+        assert download.content == (downloads / "hello-world.zip").read_bytes()
+        assert client.get("/api-docs/hook/unknown").status_code == 404
 
 
 def test_webhook_token_lifecycle_and_provider_events(tmp_path: Path) -> None:
