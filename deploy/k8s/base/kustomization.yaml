@@ -9,4 +9,4 @@ resources:
 images:
   - name: pyscripts-gateway
     newName: 192.168.0.11:15000/pyscripts/gateway
-    newTag: "0.1.2-multiconfig-20261227-37295caf"
+    newTag: "0.1.2-tasks-20261229-55f50e4d"
