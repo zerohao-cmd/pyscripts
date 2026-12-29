@@ -15,8 +15,9 @@ packages = ["sc_hook"]
 
 
 [[tool.uv.index]]
-name = "pypi"
-url = "http://192.168.0.11:12341/simple/"
-publish-url = "http://192.168.0.11:12341"
-allow-insecure-host = "http://192.168.0.11:12341"
-# uv publish --index pypi -u zero -p passwd
+name = "local"
+url = "http://192.168.0.11:12342/shrx/pkg/+simple/"
+publish-url = "http://192.168.0.11:12342/shrx/pkg/"
+allow-insecure-host = "http://192.168.0.11:12342"
+# 发布请使用
+# uv publish --index local -u shrx -p "$UV_PUBLISH_PASSWORD"
