@@ -3,7 +3,7 @@
 本文介绍平台部署后的日常使用，不涉及集群安装。尚未部署请先看
 [部署指南](./deploy/README.md)，完整脚本规范见 [Hook 接入规范](./pyproject_interface.md)。
 
-首次使用按这条顺序操作：**登录 → 创建运行环境 → 准备脚本 → 注册并发布服务 → 创建 Token → 调用和查看日志**。
+首次使用按这条顺序操作：**登录 → 创建运行环境 → 准备脚本 → 注册并发布服务 → 创建 Token → 调用和查看结果**。
 只需要调用现有接口的用户，可以直接阅读第 6、7 节。
 
 ## 1. 进入平台
@@ -166,7 +166,7 @@ async def total(a: Int64, b: Int64) -> Int64:
 
 1. 发布调用方，打开 **服务 → math-core → 概览 → 跨服务调用**。在 `add` 下勾选 `order-api`，点击「保存授权」。新接口默认拒绝所有调用方。
 2. 通过 REST 或 gRPC 调用 `order-api.total`。传入 `a=1`、`b=2` 时应返回 `3`。业务 Token 只用于入口鉴权。上例的 `math-core.add` 不出现在公共 API 文档中。
-3. 在「最近调用」中打开根请求，展开「跨服务调用」查看下游耗时、状态、代码、运行环境、配置版本和输出。子调用日志只在管理端显示。需要撤权时，取消勾选并保存。
+3. 在「最近调用」中打开根请求，展开「跨服务调用」查看下游耗时、状态、代码、运行环境、配置版本。跨服务子调用只记录元数据，子服务输出不会返回给上游。需要撤权时，取消勾选并保存。
 
 只有异步 IO Hook 可以发起调用。目标可以是异步 IO 或同步 Compute。若端点 ID 带连字符，使用 `await math["add-one"].remote_call(value=1)`。每次根请求首次调用下游时固定该服务的版本，后续调用仍会检查服务状态和授权。停服或撤权后，已开始的调用可以完成，新的调用会被拒绝。查看 [调用约束与错误码](./pyproject_interface.md#跨服务-remote_call)。
 
@@ -263,7 +263,7 @@ unset PYSCRIPTS_TEST_TOKEN
 
 | 字段 | 说明 |
 | --- | --- |
-| `request_id` / `service` / `revision` | 定位调用及实际代码版本 |
+| `task_id` / `request_id` / `service` / `revision` | 定位调用及实际代码版本 |
 | `status` / `error` | `SUCCEEDED` 或 `FAILED`，以及业务异常信息 |
 | `result` | 业务返回值，本例成功时为 `3` |
 | `logs` | 输出列表，含 `sequence`、`stream`、`content`、`emitted_at` |
@@ -311,18 +311,70 @@ Struct 返回值的业务字段直接位于 Response 中，不统一包成 `resu
 业务失败可能正常返回 Response，连接、认证或超时则可能抛出 `grpc.RpcError`。
 接口变化后重新下载并核对 Proto，破坏性变化需要更新客户端；当前没有 streaming 接口。
 
+### 异步任务和断线恢复
+
+需要在连接中断后确认执行情况时，请使用异步接口。每次业务操作生成一个 UUID，例如 Python 的 `str(uuid.uuid4())`。**先将业务单号、UUID、提交协议和原始请求保存到调用方的持久存储，再注册**。后续请求沿用同一个 API Token。
+
+| 操作 | REST | gRPC 示例 |
+| --- | --- | --- |
+| 注册 | `PUT /v1/tasks/{task_id}` | `DemoTasks.SubmitAdd(AddRequest)` |
+| 查询 | `GET /v1/tasks/{task_id}` | `TaskService.GetTaskStatus(TaskRef)` |
+| 取结果 | `GET /v1/tasks/{task_id}/result` | `DemoTasks.GetAddResult(TaskRef)` |
+
+REST 的注册体将业务参数放进 `params`。下例的 `TASK_ID` 来自已保存的业务记录。
+
+```bash
+url="http://127.0.0.1:8000/v1/tasks/${TASK_ID:?需要已保存的任务 UUID}"
+auth="Authorization: Bearer ${PYSCRIPTS_TEST_TOKEN:?缺少 API Token}"
+curl -i -X PUT "$url" -H "$auth" -H 'Content-Type: application/json' \
+  --data '{"service":"demo","endpoint":"add","params":{"a":1,"b":2}}'
+curl -sS "$url" -H "$auth"
+curl -i "$url/result" -H "$auth"
+```
+
+在 Web 的 gRPC 文档中下载任务 Proto 包，或读取 `GET /v1/catalog` 的 `task_proto_bundle_url`。解压后在根目录用 `python -m grpc_tools.protoc -I. --python_out=. --grpc_python_out=. $(find . -name '*.proto')` 生成 Python Stub。按压缩包内路径导入 `service_pb2` 和 `task_api_pb2_grpc`，公共类型从 `pyscripts_tasks.v1` 导入。已有同步客户端请保留旧 Proto 的字段编号。
+
+```python
+import time
+from pyscripts_tasks.v1 import tasks_pb2, tasks_pb2_grpc
+
+jobs = task_api_pb2_grpc.DemoTasksStub(channel)
+control = tasks_pb2_grpc.TaskServiceStub(channel)
+auth = (("authorization", "Bearer " + token),)
+ref = tasks_pb2.TaskRef(task_id=task_id)
+info = jobs.SubmitAdd(
+    service_pb2.AddRequest(a=1, b=2),
+    metadata=auth + (("pyscripts-task-id", task_id),),
+    timeout=50,
+)
+while info.status in (tasks_pb2.ACCEPTED, tasks_pb2.RUNNING):
+    time.sleep(info.retry_after_ms / 1000)
+    info = control.GetTaskStatus(ref, metadata=auth, timeout=5)
+if "GRPC" in info.available_formats:
+    result = jobs.GetAddResult(ref, metadata=auth, timeout=10)
+    print(result.execution)
+else:
+    print(info.error_code, info.format_errors)
+```
+
+- 网关保存请求摘要与执行版本，直接把参数交给 Ray。Ray 确认接收后首次注册返回 HTTP 201。网关不会持久化请求参数，重启后也不会恢复排队或重跑。响应丢失时先查原 ID，若尚未找到可用原 ID 和原请求补交。相同请求返回 200 和当前状态，gRPC 两种情况均返回 TaskInfo。REST 忽略对象键顺序，gRPC 需保持提交方法和请求字节一致。改参数、目标或协议补交会触发 `TASK_ID_CONFLICT`。
+- `ACCEPTED` 和 `RUNNING` 期间可按 `retry_after_ms` 轮询。客户端超时或断线不会取消已登记任务。尚未就绪时取结果返回 HTTP 202 或 gRPC `FAILED_PRECONDITION`。终态按 `available_formats` 取结果，双协议接口支持交叉读取，记得检查业务状态。
+- 网关并发已满时返回 429，未配置 S3 或 Ray 不可用时返回 503。先用原 ID 查询。若尚未登记，可退避后按原协议原样补交。若已经登记，原 ID 永远只返回保留期内的记录。结果写入失败会显示 `RESULT_STORAGE_FAILED`，脚本可能已经执行，先核查业务系统。
+- 默认任务结束后，结果可重复读取 24 小时，状态和 ID 去重记录保留 7 天。以状态中的到期时间为准。过期、冲突或 `OUTCOME_UNKNOWN` 时停止自动补交，核对外部副作用。新业务操作始终使用新 ID。撤销 Token 后无法再访问原任务。
+- `task_id`、执行记录 ID 和 `execution.request_id` 为同一个 UUID。原同步 POST 和同步 RPC 仍由网关生成 ID，只能在管理端查调用记录。同步调用不会自动变成可重放的异步任务。脚本的同名参数仍是普通业务字段。严格限制同步 REST 响应字段的客户端可由管理员设置 `PYSCRIPTS_SYNC_REST_TASK_ID=false`，保留原有 `request_id`，省略新增的 `task_id`、`error_detail`。
+- 等待 IO 槽位或 Compute 提交配额时保持 `ACCEPTED`。拿到配额后进入 `RUNNING`，按接口的执行超时计时。Ray 实际调度、冷启动和函数执行都可能占用此时间。超时后无法确认取消的任务标记为 `OUTCOME_UNKNOWN`，请先核查下游影响。
+
 ## 8. 查看调用记录和日志
 
-进入“调用记录”，或“服务 → 最近调用”，点击刷新按钮获取最新记录，再点击一条记录打开“调用输出”。
-可以查看状态、调用方式（REST/gRPC）、Request ID、耗时、输出大小、错误，以及带时间点的 stdout/stderr。
-本例应同时看到 IO 和内部 Compute 的打印内容。当前不保存调用参数内容。
+打开“调用记录”或“服务 → 最近调用”，查看任务 ID、状态、耗时、版本、错误摘要和跨服务调用关系。管理端不展示异步任务的业务参数或结果。遇到“待核查”时，先确认对应的 Ray 工作已结束并检查下游影响，再点击“确认已结束”解除回收保护。此操作不会重跑任务或改变失败状态。
 
-日志在执行结束后展示和随结果返回，不实时推送。平台捕获 Python 标准输出/错误；
-原生库或外部子进程绕过 Python 流的输出不保证被捕获。达到单次字节上限会标记“日志已截断”。
+新调用的 stdout、stderr 与错误详情只随执行结果交付。同步调用直接读取响应，异步调用在有效期内使用原 API Token 读取结果。平台不另存日志副本，历史日志仍能在管理端查看直至到期。
 
-在“服务 → 设置 → Endpoint 调用日志保留”设置每个接口保留的近期已完成调用数：
-默认 100，可设 1–10000；正在执行的记录不因保留策略被清理。
-这是**调用数量**，不是每次调用的日志行数。减少保留数量会清理旧的已完成记录及日志，操作前确认无需留存。
+- Python 输出默认合计最多 64 KiB，日志带 UTC 时间，超过容量或分块限制时 `logs_truncated=true`。原生库和子进程直接写文件描述符的内容不在捕获范围内。
+- 错误摘要为首行最多 512 字符。详细错误另限 16 KiB，REST 见 `error_detail`，gRPC 见 `execution.logs` 末尾的 STDERR。请勿在异常和输出中打印凭据、私密参数或业务数据。
+- “服务 → 设置 → 调用记录”可按接口设置同步历史保留数量，默认 100 条，范围 1–10000。后台默认每 5 分钟分批清理。调低保留数会立即触发一次清理。异步任务单独按时间保留，未完成和待核查记录受保护。
+
+首页“平台运行状态”分开统计等待和执行，展示最近派发、在途核查、清理状态和待核查数量。点击“待核查任务”进入独立列表，或在“调用记录”按完整 UUID、服务和状态查询。新调用不会挤掉待核查记录。确认 Ray 工作已结束且已核对外部影响后，打开记录并选择“确认已结束”。系统保留失败状态、确认人和时间，解除回收保护，不会再次运行脚本。
 
 ## 9. 常见问题
 
@@ -336,7 +388,7 @@ Struct 返回值的业务字段直接位于 Response 中，不统一包成 `resu
 | 401 / UNAUTHENTICATED | 检查 Bearer / metadata 和 Token 是否已删除；管理员登录不能替代 Token |
 | HTTP 成功但业务没成功 | 检查 REST `status` 或 gRPC `execution.status`，以及 `error` 和调用记录 |
 | 首次调用明显较慢 | 新环境或新 Worker 可能安装依赖、下载代码；正式接入前先做真实调用验证 |
-| 日志没有立即出现 | 当前日志在调用结束后返回，点击刷新后查看 |
+| 管理端没有新日志 | 日志只随结果交付。同步查看响应，异步使用原 Token 获取结果 |
 | Webhook 不更新 | 检查跟踪分支、仓库通知地址/事件，联系运维查看后台发布错误 |
 
 排障时提供服务名、Endpoint、Request ID、Revision 和报错即可，不要发送密码或完整 Token。

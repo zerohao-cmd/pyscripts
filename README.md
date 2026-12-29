@@ -20,7 +20,7 @@ into the same actor while retaining isolated Python module namespaces.
 - Create versioned dependency labels, validate them in temporary Ray Runtime
   Environments, and migrate services that follow an active label without
   restarting the API.
-- Operate services, revisions, Proto contract downloads, and invocation logs from a
+- Operate services, revisions, Proto contract downloads, and invocation history from a
   lightweight SolidJS console.
 
 ## Service configuration
@@ -593,25 +593,32 @@ Every invocation records its execution kind, artifact digest, runtime-profile
 version, and environment digest. A retiring environment waits for both Actor
 leases and Compute Task invocation snapshots to finish.
 
-Python `sys.stdout` and `sys.stderr` output is isolated per invocation and
-stored when execution finishes. The first implementation is intentionally
-non-streaming: the HTTP/gRPC result and captured log chunks return from Ray as
-one outcome, then the control plane commits the invocation status and logs in
-the same transaction. REST returns status and logs in its invocation envelope;
-generated gRPC responses expose the same data through the strongly typed
-`execution` field. This response envelope is mandatory for generated contracts;
-upgrading a legacy generated response without `execution` is a breaking contract
-change and requires publishing a new revision. Every chunk carries the UTC timestamp captured on the
-Worker when that output was emitted; the Web console displays it in the
-browser's local time with millisecond precision. Read logs with
-`GET /admin/invocations/{invocation_id}/logs` or by clicking an invocation in
-the Web console. Each service endpoint has an independently configurable
-recent-invocation retention count; reducing it prunes the oldest completed
-invocations without touching running work. `PYSCRIPTS_INVOCATION_LOG_MAX_BYTES`
-bounds output captured for one invocation,
-`PYSCRIPTS_INVOCATION_LOG_CHUNK_BYTES` controls database chunk size, and
-`PYSCRIPTS_CAPTURE_STDERR` enables stderr capture. Native file-descriptor
-writes and child-process output are outside this first version.
+### Asynchronous tasks and result delivery
+
+A client saves its UUID before submitting a task. Use `PUT /v1/tasks/{task_id}`,
+`GET /v1/tasks/{task_id}` and `GET /v1/tasks/{task_id}/result` with the same API
+token. The generated gRPC task stub accepts the UUID as `pyscripts-task-id`
+metadata. Download the additional bundle from `task_proto_bundle_url` in
+`/v1/catalog`. Both transports share the same registration, execution snapshot
+and ID. Existing synchronous methods generate their own UUID and retain the
+`request_id` field. Only async submissions support recovery by ID.
+
+The gateway records ownership, a request digest and the revision, runtime and
+Config versions in PostgreSQL. It sends the input directly to Ray and returns
+after the Router acknowledges receipt. A disconnected caller can still query
+the task. The gateway never saves or replays the input. If the outcome is
+unknown, check downstream effects before taking any further action.
+
+New asynchronous submissions require a private S3 result store. Results
+expire after 24 hours by default. Status and deduplication records last seven
+days. Synchronous calls return their result directly. Python output defaults
+to 64 KiB per invocation. Error diagnostics have a separate 16 KiB limit.
+PostgreSQL retains a short error summary and call metadata. Historic logs
+remain readable until pruned.
+
+For clients that reject additional JSON keys set `PYSCRIPTS_SYNC_REST_TASK_ID=false`.
+See the [client guide](USER_GUIDE.md#异步任务和断线恢复),
+[task contract](TASK_API_PLAN.md) and [rollback guide](deploy/README.md#异步任务兼容回退).
 
 Compute endpoints may override the default task resources in their decorator:
 

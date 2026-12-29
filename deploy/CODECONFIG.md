@@ -122,6 +122,21 @@
 | `PYSCRIPTS_OBJECT_STORE_CONNECT_TIMEOUT_SECONDS` | `10` | 控制面连接 S3 的超时，单位秒。 |
 | `PYSCRIPTS_OBJECT_STORE_READ_TIMEOUT_SECONDS` | `120` | 控制面读取 S3 响应的超时，单位秒。 |
 
+## 异步任务
+
+未设置下列字段时自动使用代码默认值。新异步任务要求启用私有 S3 结果存储。请求只传给 Ray。同步接口无需额外的结果存储。
+
+| 字段 | 代码默认值 | 用途 |
+| --- | --- | --- |
+| `PYSCRIPTS_SYNC_REST_TASK_ID` | true | 同步 REST 响应增加与 request_id 相同的 task_id 和可空的 error_detail。使用严格旧响应模型时可关闭，不影响异步接口。 |
+| `PYSCRIPTS_TASK_SUBMISSION_ENABLED` | true | 接收新 ID。关闭后原 ID 仍可补交、查询和取结果。 |
+| `PYSCRIPTS_TASK_CONCURRENCY` | 32 | 每个网关进程允许的异步并发数，含等待资源、执行和结果回写。超出时直接返回 429。 |
+| `PYSCRIPTS_TASK_MAX_BYTES` | 4194304 | 请求与每种结果的字节上限，gRPC 还受收发上限约束。 |
+| `PYSCRIPTS_TASK_RESULT_TTL_HOURS` | 24 | 终态起异步结果及其附带日志的保留小时数，取值 1–87600。 |
+| `PYSCRIPTS_TASK_DEDUP_TTL_HOURS` | 168 | 终态起 ID 与状态保留小时数，取值 1–87600，须覆盖结果保留期。 |
+| `PYSCRIPTS_TASK_CLEANUP_INTERVAL_SECONDS` | 300 | 数据库与 S3 独立清理的常规间隔秒数，取值 1–86400。满批时提前继续。 |
+| `PYSCRIPTS_TASK_SHUTDOWN_SECONDS` | 45 | 关闭前等待在途任务结束的秒数。 |
+
 ## gRPC
 
 | 字段 | 代码默认值 | 用途 |

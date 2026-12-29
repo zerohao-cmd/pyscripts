@@ -46,11 +46,14 @@ finally:
 """
     ready_file = tmp_path / "ready"
     environment = {**os.environ, "RAY_AUTH_MODE": "token", "RAY_AUTH_TOKEN": token}
+    # The in-test Ray proxy forks its second server with live gRPC threads.
+    # Avoid the epoll1 KICKED assertion in that local child on reconnect.
+    server_environment = {**environment, "GRPC_POLL_STRATEGY": "poll"}
     # Ray's Unix socket paths need a short parent directory (<107 bytes total).
     with tempfile.TemporaryDirectory(prefix="ra-") as ray_tmp, (tmp_path / "ray-server.log").open("w+") as log:
         process = subprocess.Popen(
             [sys.executable, "-c", server_code, str(port), ray_tmp, str(ready_file), str(client_port)],
-            env=environment,
+            env=server_environment,
             stdout=log,
             stderr=subprocess.STDOUT,
         )

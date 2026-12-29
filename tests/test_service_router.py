@@ -152,7 +152,9 @@ async def test_full_pool_rejects_child_instead_of_waiting_for_parent(monkeypatch
         await scheduler.close("owner")
 
 
-async def test_live_snapshot_counts_concurrent_children_and_cleans_up_on_cancel(monkeypatch):
+async def test_live_snapshot_counts_concurrent_children_and_cleans_up_on_cancel(
+    monkeypatch,
+):
     settings = Settings()
     source = target("frontend", "io")
     dest = replace(target("backend", "compute"), config_version_id=uuid.uuid4())
@@ -174,10 +176,12 @@ async def test_live_snapshot_counts_concurrent_children_and_cleans_up_on_cancel(
 
     async def execute(endpoint, request_id, params, *, dispatch=None, internal_depth=0):
         if endpoint is source:
-            await asyncio.gather(*(
-                scheduler.call(dispatch.token, "backend", "run", (i,), {}, 0)
-                for i in range(2)
-            ))
+            await asyncio.gather(
+                *(
+                    scheduler.call(dispatch.token, "backend", "run", (i,), {}, 0)
+                    for i in range(2)
+                )
+            )
         else:
             if len(scheduler.inflight[key, "run"]) == 2:
                 started.set()
@@ -208,3 +212,80 @@ async def test_live_snapshot_counts_concurrent_children_and_cleans_up_on_cancel(
     finally:
         wait.set()
         await scheduler.close("owner")
+
+
+async def test_task_reservations_are_single_use_and_expire_without_dispatch(
+    monkeypatch,
+):
+    from unittest.mock import AsyncMock
+
+    from pyscripts.runtime.directory import TaskSlot
+
+    config = Settings(actor_lease_ttl_seconds=0.25)
+    service = router.ServiceRouter(
+        config, "owner", router.Registry({}, set(), time.time() + 60)
+    )
+    job = replace(target("jobs", "compute"), async_task=True)
+    limit = asyncio.BoundedSemaphore(1)
+
+    async def reserve(*args):
+        await limit.acquire()
+        return TaskSlot(compute=limit)
+
+    execute = AsyncMock(return_value=ExecutionOutcome(True, 3))
+    monkeypatch.setattr(service.scheduler, "reserve_task", reserve)
+    monkeypatch.setattr(service.scheduler, "execute", execute)
+    try:
+        stale = await service.admit("owner", job, uuid.uuid4())
+        assert limit.locked()
+        await asyncio.wait_for(limit.acquire(), 1)
+        limit.release()
+        assert not service.reservations
+        with pytest.raises(PoolOverloadedError):
+            await service.execute_reserved("owner", stale, {}, False, time.time() + 1)
+        execute.assert_not_awaited()
+        released = await service.admit("owner", job, uuid.uuid4())
+        await service.release("owner", released)
+        assert not limit.locked()
+        ticket = await service.admit("owner", job, uuid.uuid4())
+        await service.execute_reserved("owner", ticket, {}, False, time.time() + 1)
+        result, _ = await service.wait_result("owner", ticket)
+        assert result.value == 3 and not limit.locked()
+        with pytest.raises(PoolOverloadedError):
+            await service.execute_reserved("owner", ticket, {}, False, time.time() + 1)
+        execute.assert_awaited_once()
+    finally:
+        await service.close("owner")
+
+
+async def test_late_completion_is_not_a_cancellation_acknowledgement(monkeypatch):
+    service = router.ServiceRouter(
+        Settings(), "owner", router.Registry({}, set(), time.time() + 60)
+    )
+    entered = asyncio.Event()
+    request_id = uuid.uuid4()
+
+    async def ignores_cancellation(*args, **kwargs):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            return ExecutionOutcome(True, 3)
+
+    monkeypatch.setattr(service.scheduler, "execute", ignores_cancellation)
+    try:
+        job = asyncio.create_task(
+            service.execute(
+                "owner",
+                target("jobs", "compute"),
+                request_id,
+                {},
+                False,
+                time.time() + 5,
+            )
+        )
+        await asyncio.wait_for(entered.wait(), 1)
+        assert await service.cancel("owner", request_id) is None
+        assert (await job)[0].succeeded
+    finally:
+        await service.close("owner")

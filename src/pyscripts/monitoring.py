@@ -29,6 +29,7 @@ from pyscripts.models import (
     ServiceConfigVersion,
     ServiceRelease,
     ServiceStatus,
+    TaskRequest,
 )
 from pyscripts.runtime.router import VersionKey
 from pyscripts.runtime.target import manifest_timeout
@@ -60,7 +61,13 @@ class PoolSample(BaseModel):
     loaded: list[LoadedCode]
 
 
-class EndpointActivity(BaseModel):
+class ActivityTimes(BaseModel):
+    queued: int = 0
+    running: int = 0
+    longest_queue_seconds: float = 0
+
+
+class EndpointActivity(ActivityTimes):
     endpoint_id: str
     transport: str
     count: int
@@ -68,7 +75,7 @@ class EndpointActivity(BaseModel):
     timeout_seconds: float
 
 
-class VersionActivity(BaseModel):
+class VersionActivity(ActivityTimes):
     revision_id: UUID
     revision: str
     config_version_id: UUID | None
@@ -83,7 +90,7 @@ class VersionActivity(BaseModel):
     endpoints: list[EndpointActivity] = Field(default_factory=list)
 
 
-class ServiceSummary(BaseModel):
+class ServiceSummary(ActivityTimes):
     service_id: UUID
     service: str
     incoming: int = 0
@@ -99,7 +106,19 @@ class Sample(BaseModel):
     router_available: bool
 
 
+class DispatcherHealth(BaseModel):
+    healthy: bool
+    storage_enabled: bool
+    submission_enabled: bool
+    cleanup_healthy: bool
+    last_dispatch_at: datetime | None
+    last_success: dict[str, datetime]
+    failures: dict[str, int]
+
+
 class Overview(Sample):
+    needs_reconciliation: int = 0
+    dispatcher: DispatcherHealth | None = None
     services: list[ServiceSummary]
     pools: list[PoolSample]
     pool_interval_seconds: float
@@ -181,7 +200,11 @@ async def _incoming(session: AsyncSession):
         select(
             *columns,
             func.count(),
-            func.min(func.coalesce(Invocation.started_at, Invocation.created_at)),
+            func.min(func.coalesce(Invocation.started_at, Invocation.created_at)).filter(
+                Invocation.status == InvocationStatus.RUNNING
+            ),
+            func.count().filter(Invocation.status == InvocationStatus.ACCEPTED),
+            func.min(Invocation.created_at).filter(Invocation.status == InvocationStatus.ACCEPTED),
         )
         .select_from(Invocation)
         .outerjoin(
@@ -195,8 +218,10 @@ async def _incoming(session: AsyncSession):
             VersionKey(*row[:4]),
             row.endpoint_id,
             row.transport or "LEGACY",
+            row[-4],
+            _utc(row[-3]).timestamp() if row[-3] else None,
             row[-2],
-            _utc(row[-1]).timestamp(),
+            _utc(row[-1]).timestamp() if row[-1] else None,
         )
         for row in rows
     ]
@@ -301,11 +326,15 @@ class RuntimeMonitor:
         groups = defaultdict(list)
         async with self.sessions() as session:
             bindings = await _bindings(session)
+            pending = await session.scalar(
+                select(func.count()).select_from(TaskRequest)
+                .where(TaskRequest.needs_reconciliation.is_(True))
+            )
             calls = await _incoming(session)
             for key, endpoint, count, started in remote["calls"]:
-                calls.append((key, endpoint, "SERVICE", count, started))
-            for key, endpoint, transport, count, started in calls:
-                groups[key].append((endpoint, transport, count, started))
+                calls.append((key, endpoint, "SERVICE", count, started, 0, None))
+            for key, endpoint, transport, count, started, queued, waiting in calls:
+                groups[key].append((endpoint, transport, count, started, queued, waiting))
             current = {}
             versions = defaultdict(dict)
             for sid, _, _, rid, cid, pid, prev_rid, prev_cid, prev_pid in bindings:
@@ -340,11 +369,14 @@ class RuntimeMonitor:
                         endpoint_id=endpoint,
                         transport=transport,
                         count=count,
-                        longest_seconds=max(0, now.timestamp() - started),
+                        longest_seconds=max(0, now.timestamp() - started) if started else 0,
+                        queued=queued,
+                        running=count - queued,
+                        longest_queue_seconds=max(0, now.timestamp() - waiting) if waiting else 0,
                         timeout_seconds=timeouts.get((rid, endpoint))
                         or self.settings.invocation_timeout_seconds,
                     )
-                    for endpoint, transport, count, started in groups[key]
+                    for endpoint, transport, count, started, queued, waiting in groups[key]
                 ]
                 incoming = sum(e.count for e in endpoints if e.transport != "SERVICE")
                 cross = sum(e.count for e in endpoints if e.transport == "SERVICE")
@@ -359,7 +391,12 @@ class RuntimeMonitor:
                     state = "UNKNOWN"
                 else:
                     state = "STOPPED" if selected else "DRAINED"
+                queued = sum(e.queued for e in endpoints)
+                longest_wait = max((e.longest_queue_seconds for e in endpoints), default=0)
                 summary.incoming += incoming
+                summary.queued += queued
+                summary.running += incoming - queued
+                summary.longest_queue_seconds = max(summary.longest_queue_seconds, longest_wait)
                 summary.longest_seconds = max(summary.longest_seconds, longest)
                 if incoming or cross:
                     summary.active_versions += 1
@@ -378,6 +415,9 @@ class RuntimeMonitor:
                         ),
                         state=state,
                         incoming=incoming,
+                        queued=queued,
+                        running=incoming - queued,
+                        longest_queue_seconds=longest_wait,
                         cross_service=cross if available else None,
                         pinned_roots=pins,
                         longest_seconds=longest,
@@ -391,6 +431,7 @@ class RuntimeMonitor:
                 versions=rows,
             )
         overview = Overview(
+            needs_reconciliation=pending,
             sampled_at=now,
             router_available=available,
             services=[item.summary for item in services.values()],
@@ -402,7 +443,9 @@ class RuntimeMonitor:
 
 @router.get("/runtime/overview")
 async def overview(request: Request) -> Overview:
-    return (await request.app.state.monitor.snapshot()).overview
+    snapshot = await request.app.state.monitor.snapshot()
+    health = DispatcherHealth(**request.app.state.task_dispatcher.metrics())
+    return snapshot.overview.model_copy(update={"dispatcher": health})
 
 
 @router.get("/services/{service_id}/runtime")

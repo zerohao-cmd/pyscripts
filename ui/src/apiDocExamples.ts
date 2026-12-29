@@ -66,10 +66,10 @@ export function responseSample(service: PublicService, endpoint: PublicEndpoint,
     ...(transport === "grpc" ? { endpoint: endpoint.id } : {}),
     status: transport === "grpc" ? "PYSCRIPTS_EXECUTION_STATUS_SUCCEEDED" : "SUCCEEDED",
     error: transport === "grpc" ? "" : null,
-    logs: [{ sequence: 0, stream: transport === "grpc" ? "PYSCRIPTS_LOG_STREAM_STDOUT" : "STDOUT", content: "ok\n", emitted_at: "2024-07-03T09:46:40Z" }],
-    log_bytes: transport === "grpc" ? "3" : 3, logs_truncated: false,
+    logs: [],
+    log_bytes: transport === "grpc" ? "0" : 0, logs_truncated: false,
   };
-  if (transport === "rest") return { ...execution, result };
+  if (transport === "rest") return { ...execution, task_id: execution.request_id, error_detail: null, result };
   return { ...(endpoint.response_schema.type === "Struct" ? result as Record<string, unknown> : { result }), execution };
 }
 
@@ -97,6 +97,54 @@ export const demoEndpoint: PublicEndpoint = {
   timeout_seconds: null, timeout_source: null,
   parameters: { x: { type: "Int64" }, y: { type: "Int64" } }, response_schema: { type: "Int64" },
   rest_path: "/v1/services/example/add",
+  grpc_submit_method: "/pyscripts.generated.example_s11111111222233334444555555555555.v1.tasks.ExampleTasks/SubmitAdd",
+  grpc_result_method: "/pyscripts.generated.example_s11111111222233334444555555555555.v1.tasks.ExampleTasks/GetAddResult",
   grpc_service: "pyscripts.generated.example_s11111111222233334444555555555555.v1.ExampleService", grpc_method: "Add",
 };
 export const demoService: PublicService = { name: "example", revision: "example-revision", endpoints: [demoEndpoint], grpc_contract_url: null };
+
+export function taskSample(service: PublicService, endpoint: PublicEndpoint, transport: Transport, origin: string) {
+  const polling = 'while info["status"] in ("ACCEPTED", "RUNNING"):\n    time.sleep(info["retry_after_ms"] / 1000)';
+  if (transport === "rest") {
+    const body = JSON.stringify({ service: service.name, endpoint: endpoint.id, params: requestSample(endpoint, "rest") });
+    return `import json, os, time, requests
+
+# 业务方在首次提交前生成并保存 UUID，断线恢复时复用
+task_id = os.environ["TASK_ID"]
+url = "${origin}/v1/tasks/" + task_id
+headers = {"Authorization": "Bearer " + os.environ["PYSCRIPTS_API_TOKEN"]}
+body = json.loads(r'''${body}''')
+response = requests.put(url, headers=headers, json=body, timeout=50)
+response.raise_for_status()
+info = response.json()
+${polling}
+    response = requests.get(url, headers=headers, timeout=10)
+    response.raise_for_status()
+    info = response.json()
+if "REST" in info["available_formats"]:
+    response = requests.get(url + "/result", headers=headers, timeout=10)
+    response.raise_for_status()
+    print(response.json())
+else:
+    print(info["status"], info["error_code"], info["format_errors"])`;
+  }
+  const submit = endpoint.grpc_submit_method?.split("/").pop();
+  const result = endpoint.grpc_result_method?.split("/").pop();
+  return `import os, time
+from pyscripts_tasks.v1 import tasks_pb2, tasks_pb2_grpc
+
+# jobs 是 ${endpoint.grpc_submit_method?.split("/")[1]?.split(".").pop()}Stub(channel)，request 与同步调用共用
+control = tasks_pb2_grpc.TaskServiceStub(channel)
+task_id = os.environ["TASK_ID"]
+ref = tasks_pb2.TaskRef(task_id=task_id)
+auth = (("authorization", "Bearer " + os.environ["PYSCRIPTS_API_TOKEN"]),)
+info = jobs.${submit}(request, metadata=auth + (("pyscripts-task-id", task_id),), timeout=50)
+while info.status in (tasks_pb2.ACCEPTED, tasks_pb2.RUNNING):
+    time.sleep(info.retry_after_ms / 1000)
+    info = control.GetTaskStatus(ref, metadata=auth, timeout=10)
+if "GRPC" in info.available_formats:
+    response = jobs.${result}(ref, metadata=auth, timeout=10)
+    print(response.execution)
+else:
+    print(info.status, info.error_code, info.format_errors)`;
+}

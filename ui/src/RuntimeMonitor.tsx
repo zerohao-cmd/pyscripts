@@ -93,11 +93,15 @@ function createMonitor<T extends RuntimeSnapshot>(
   return { data, Header };
 }
 
-export const RuntimeOverviewBar: Component<{ onSelect: (id: string) => void }> = props => {
+export const RuntimeOverviewBar: Component<{ onPending: () => void; onSelect: (id: string) => void }> = props => {
   const monitor = createMonitor(api.runtimeOverview);
   const totals = createMemo(() => {
     const services = monitor.data()?.services ?? [];
     return {
+      queued: services.reduce((n, s) => n + s.queued, 0),
+      running: services.reduce((n, s) => n + s.running, 0),
+      queueTime: Math.max(0, ...services.map(s => s.longest_queue_seconds)),
+      runtime: Math.max(0, ...services.map(s => s.longest_seconds)),
       incoming: services.reduce((n, s) => n + s.incoming, 0),
       cross: services.reduce((n, s) => n + (s.cross_service ?? 0), 0),
       draining: services.reduce((n, s) => n + s.draining_versions, 0),
@@ -113,7 +117,26 @@ export const RuntimeOverviewBar: Component<{ onSelect: (id: string) => void }> =
         <div><dt>入口调用</dt><dd>{totals().incoming}</dd></div>
         <div><dt>跨服务调用</dt><dd>{data().router_available ? totals().cross : "—"}</dd></div>
         <div><dt>排空中的版本组合</dt><dd>{data().router_available ? totals().draining : "—"}</dd></div>
+        <div><dt>等待执行</dt><dd>{totals().queued}</dd></div>
+        <div><dt>入口执行中</dt><dd>{totals().running}</dd></div>
+        <div><dt>最长等待</dt><dd>{totals().queued ? duration(totals().queueTime) : "—"}</dd></div>
+        <div><dt>最长执行</dt><dd>{totals().runtime ? duration(totals().runtime) : "—"}</dd></div>
       </dl>
+      <div class="task-health">
+        <button class="text-button" classList={{"monitor-warning": data().needs_reconciliation > 0}}
+          onClick={props.onPending}>待核查任务 {data().needs_reconciliation} <Icon name="chevron" size={13}/></button>
+        <Show when={data().dispatcher}>{d => <>
+          <span classList={{"monitor-warning": !d().healthy}}>调度器 {d().healthy ? "正常" : "异常"}</span>
+          <Show when={!d().storage_enabled}><span class="monitor-warning">异步结果存储不可用</span></Show>
+          <Show when={!d().submission_enabled}><span>已暂停注册</span></Show>
+          <span>最近派发 {d().last_dispatch_at ? clock(d().last_dispatch_at!) : "—"}</span>
+          <span>在途核查 {d().last_success.recover ? clock(d().last_success.recover) : "—"}</span>
+          <span classList={{"monitor-warning": !d().cleanup_healthy}}>数据清理 {d().cleanup_healthy ? (d().last_success.cleanup ? clock(d().last_success.cleanup) : "—") : "异常"}</span>
+          <Show when={Object.values(d().failures).some(Boolean)}>
+            <span class="monitor-warning">连续失败 · 核查 {d().failures.recover} · 数据库 {d().failures.cleanup} · 对象存储 {d().failures.objects}</span>
+          </Show>
+        </>}</Show>
+      </div>
       <div class="monitor-links">
         <For each={totals().visible}>{s =>
           <button onClick={() => props.onSelect(s.service_id)}>
@@ -165,7 +188,7 @@ const CallDetails: Component<{ serviceId: string; selection: Selection; onClose:
         <For each={calls().slice(0, size)} fallback={<p>当前页没有在途调用，调用可能已经结束。</p>}>{call =>
           <div class="monitor-call">
             <span>调用 ID <InvocationId id={call.id} /></span>
-            <time datetime={call.started_at}>{new Date(call.started_at).toLocaleString("zh-CN")} 开始</time>
+            <time datetime={call.started_at}>{new Date(call.started_at).toLocaleString("zh-CN")} {call.status === "ACCEPTED" ? "登记" : "开始"}</time>
             <Show when={call.root_id !== call.id}><span>入口 ID <InvocationId id={call.root_id} /></span></Show>
           </div>
         }</For>
@@ -192,9 +215,9 @@ export const ServiceMonitor: Component<{ serviceId: string }> = props => {
         <div><dt>入口调用</dt><dd>{data().summary.incoming}</dd></div>
         <div><dt>跨服务调用</dt><dd>{data().summary.cross_service ?? "—"}</dd></div>
         <div><dt>在途版本组合</dt><dd>{data().summary.active_versions}</dd></div>
-        <div><dt>最长在途时间</dt><dd>{data().summary.active_versions ? duration(data().summary.longest_seconds) : "—"}</dd></div>
+        <div><dt>最长执行时间</dt><dd>{data().summary.longest_seconds ? duration(data().summary.longest_seconds) : "—"}</dd></div>
       </dl>
-      <p>入口调用包含等待调度的 REST 和 gRPC 请求。跨服务调用按被调用方统计，同一服务内的调用不重复计算。</p>
+      <p>入口等待 {data().summary.queued} 条，最长等待 {duration(data().summary.longest_queue_seconds)}。正在执行 {data().summary.running} 条。跨服务调用按被调用方统计，同一服务内的调用不重复计算。</p>
       <h4>版本分布</h4>
       <div class="monitor-list">
         <div class="monitor-version monitor-columns"><span>代码版本</span><span>Config</span><span>运行环境</span><span>入口</span><span>跨服务</span><span>引用链</span><span>最长耗时</span><span>状态</span></div>
@@ -206,7 +229,7 @@ export const ServiceMonitor: Component<{ serviceId: string }> = props => {
             <span data-label="入口">{v().incoming}</span>
             <span data-label="跨服务">{v().cross_service ?? "—"}</span>
             <span data-label="引用链">{v().pinned_roots ?? "—"}</span>
-            <span data-label="最长耗时">{v().endpoints.length ? duration(v().longest_seconds) : "—"}</span>
+            <span data-label="最长耗时">{v().longest_seconds ? duration(v().longest_seconds) : "—"}</span>
             <strong class="monitor-state" data-state={v().state}>{states[v().state]}</strong>
           </div>
         }</Index>
@@ -217,10 +240,10 @@ export const ServiceMonitor: Component<{ serviceId: string }> = props => {
         <div class="monitor-endpoint monitor-columns"><span>Endpoint / 版本</span><span>调用方式</span><span>最长耗时</span><span>接口超时</span><span>在途</span></div>
         <Index each={activity()} fallback={<p>{data().router_available ? "暂无在途调用。" : "暂无在途入口调用。"}</p>}>{item =>
           <button class="monitor-endpoint" onClick={() => setSelection(item())}>
-            <span><code>{item().endpoint.endpoint_id}</code><small>{versionName(item().version)}</small></span>
+            <span><code>{item().endpoint.endpoint_id}</code><small>{versionName(item().version)}</small><small>等待 {item().endpoint.queued} · 执行 {item().endpoint.running}</small></span>
             <span>{transports[item().endpoint.transport]}</span>
             <span data-label="最长耗时" classList={{"monitor-warning": item().endpoint.longest_seconds > item().endpoint.timeout_seconds}}>
-              {duration(item().endpoint.longest_seconds)}
+              {item().endpoint.running ? duration(item().endpoint.longest_seconds) : "—"}
             </span>
             <span data-label="接口超时">{item().endpoint.timeout_seconds} 秒</span>
             <strong>{item().endpoint.count} <Icon name="chevron" size={13} /></strong>

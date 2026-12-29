@@ -34,6 +34,7 @@ class PlatformRoutes(GrpcRouteRegistry):
     async def refresh(self, session_factory) -> int:
         async with self._lock:
             async with session_factory() as session:
+                await self.load_history(session)
                 repo = PlatformRepository(session)
                 targets = await repo.list_active_endpoints()
                 active = {target.service_id for target in targets}

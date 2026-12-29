@@ -117,6 +117,7 @@ class ActorRemoteCallBackend:
         payload = dict(bound.arguments)
         child_context = {
             **self.context,
+            "_async_task": False,
             "endpoint": definition.id,
             "transport": "internal",
             "internal_call_depth": depth,
@@ -198,7 +199,7 @@ class ActorRemoteCallBackend:
 
         if not isinstance(result, ExecutionOutcome):
             return result
-        replay_captured_output(result.logs)
+        replay_captured_output(result.logs, truncated=result.logs_truncated)
         if not result.succeeded:
             detail = ": ".join(
                 part for part in (result.error_type, result.error_message) if part
@@ -439,7 +440,7 @@ class UnifiedActor:
         if not task.cancelling():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        return True
+        return task.cancelled()
 
     async def cancel_reservation(self, lease_id: str) -> bool:
         return await self.admission.cancel_reservation(lease_id)

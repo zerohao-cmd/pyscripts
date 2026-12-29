@@ -281,13 +281,17 @@ def test_service_calls_end_to_end(tmp_path):
             )
             policy(client, math, back, "sub")
             policy(client, front, back, "run")
+            assert client.patch(
+                f"/admin/services/{front}/endpoints/run/invocation-policy",
+                json={"retention_count": 100},
+            ).is_success
             value = invoke(2)
             calls = trace()
             assert value == 5, calls
             assert [c["service"] for c in calls] == ["backend", "math-core"]
             assert calls[1]["parent_id"] == calls[0]["id"]
             assert calls[1]["runtime_profile"] == "math-pool"
-            assert "math compute" in str(calls[1]["logs"])
+            assert "logs" not in calls[1]
             assert calls[0]["config_version_id"] and not calls[1]["config_version_id"]
             assert len(client.get("/admin/invocations").json()) == 2
             assert invoke(-1) == -101

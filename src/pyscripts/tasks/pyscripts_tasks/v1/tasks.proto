@@ -1,0 +1,36 @@
+syntax = "proto3";
+package pyscripts.tasks.v1;
+
+service TaskService {
+  rpc GetTaskStatus(TaskRef) returns (TaskInfo);
+}
+message TaskRef { string task_id = 1; }
+enum TaskState {
+  TASK_STATE_UNSPECIFIED = 0;
+  ACCEPTED = 1;
+  RUNNING = 2;
+  SUCCEEDED = 3;
+  FAILED = 4;
+  TIMED_OUT = 5;
+  CANCELLED = 6;
+}
+message TaskInfo {
+  string task_id = 1;
+  string service = 2;
+  string endpoint = 3;
+  string revision = 4;
+  string transport = 5;
+  TaskState status = 6;
+  string created_at = 7;
+  optional string started_at = 8;
+  optional string finished_at = 9;
+  optional string error_code = 10;
+  optional string error = 11;
+  repeated string available_formats = 12;
+  optional string result_expires_at = 13;
+  optional string dedup_expires_at = 14;
+  optional string contract_id = 15;
+  optional string grpc_result_method = 16;
+  uint32 retry_after_ms = 17;
+  map<string, string> format_errors = 18;
+}

@@ -642,7 +642,7 @@ requires-dist = [
     { name = "grpcio-tools", specifier = ">=1.74.0" },
     { name = "httpx", specifier = ">=0.28.0,<1" },
     { name = "packaging", specifier = ">=25.0" },
-    { name = "protobuf", specifier = ">=6.31.0" },
+    { name = "protobuf", specifier = ">=7.35.1" },
     { name = "pyarrow", specifier = ">=19.0.0" },
     { name = "pydantic-settings", specifier = ">=2.10.0" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.12,<3" },

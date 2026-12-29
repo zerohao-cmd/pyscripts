@@ -46,6 +46,7 @@ class ResolvedEndpoint:
     parameter_order: tuple[str, ...] = ()
     optional_parameters: tuple[str, ...] = ()
     time_out: float | None = None
+    async_task: bool = False
 
     def timeout_seconds(self, default: float) -> float:
         return self.time_out if self.time_out is not None else default

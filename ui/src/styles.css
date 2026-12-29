@@ -820,3 +820,11 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
   .monitor { padding: 16px 13px; }
   .config-tabs { flex-wrap: wrap; padding-inline: 13px; gap: 0 16px; }
 }
+
+.history-filters { display: grid; grid-template-columns: 1fr 1fr minmax(240px, 2fr) auto; gap: 12px; align-items: end; padding: 16px 22px; }
+.activity-panel .version-pagination, .history-message { padding: 14px 22px; }
+.activity-panel [aria-pressed="false"] { color: var(--muted); }
+.activity-panel [aria-pressed="true"] { color: var(--mint); }
+.task-health { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin-top: 12px; color: var(--muted); font-size: 12px; }
+@media(max-width: 900px) { .history-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media(max-width: 520px) { .history-filters { grid-template-columns: minmax(0, 1fr); } }

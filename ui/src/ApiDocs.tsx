@@ -5,7 +5,7 @@ import { copyText } from "./clipboard";
 import { Icon } from "./icons";
 import type { PublicService } from "./types";
 import {
-  demoEndpoint, demoService, requestSample, responseSample,
+  demoEndpoint, demoService, requestSample, responseSample, taskSample,
   schemaRows, typeMappings, type Schema, type Transport,
 } from "./apiDocExamples";
 
@@ -44,7 +44,7 @@ const Fields: Component<{ schema: Schema; transport: Transport; root?: string }>
 );
 
 const executionFields = [
-  ["request_id", "string（UUID）", "string", "调用标识，用于查询日志和定位问题。"],
+  ["request_id", "string（UUID）", "string", "与 task_id 共用同一个 UUID。同步调用由平台生成，异步调用由提交者生成。"],
   ["service / revision", "string", "string", "实际执行的服务和版本。"],
   ["status", "string", "PyscriptsExecutionStatus", "REST：SUCCEEDED / FAILED；gRPC：对应枚举值 1 / 2，0 为未指定。"],
   ["error", "string | null", "string", "REST 成功时为 null；gRPC 成功时为空字符串。失败时包含错误摘要。"],
@@ -98,7 +98,7 @@ const ApiDocs: Component = () => {
       <aside class="api-docs-sidebar">
         <span class="eyebrow">开发者文档</span>
         <nav class="api-protocols" aria-label="API 文档"><a href="/api-docs/rest" aria-current={!isTypes && isRest ? "page" : undefined}>REST <span>JSON / HTTP</span></a><a href="/api-docs/grpc" aria-current={!isTypes && !isRest ? "page" : undefined}>gRPC <span>Protocol Buffers</span></a><a href="/api-docs/types" aria-current={isTypes ? "page" : undefined}>数据类型 <span>Hook / gRPC / JSON</span></a></nav>
-        <nav class="api-toc" aria-label="页内导航"><Show when={isTypes} fallback={<><a href="#overview">接入与鉴权</a><a href="#endpoints">请求与返回结构</a><a href="#errors">错误与执行状态</a></>}><a href="#types">完整类型映射</a><a href="#formats">值格式与边界</a></Show></nav>
+        <nav class="api-toc" aria-label="页内导航"><Show when={isTypes} fallback={<><a href="#overview">接入与鉴权</a><a href="#endpoints">请求与返回结构</a><a href="#tasks">异步任务</a><a href="#errors">错误与执行状态</a></>}><a href="#types">完整类型映射</a><a href="#formats">值格式与边界</a></Show></nav>
         <p class="api-sidebar-note">{isTypes ? "查看同一数据类型在不同协议中的表示和编码规则。" : <>文档随活动版本更新。<br />示例值请替换为业务数据。</>}</p>
       </aside>
       <main class="api-docs-content">
@@ -107,7 +107,7 @@ const ApiDocs: Component = () => {
           <span class="eyebrow">{isRest ? "REST API" : "gRPC API"} / 开发指南</span>
           <h1>{isRest ? "用 JSON 调用脚本服务" : "用 gRPC 调用脚本服务"}</h1>
           <p class="api-lead">{isRest ? "发送带 API Token 的 POST 请求。参数直接放在 JSON 顶层，函数结果、执行状态和日志随响应一起返回。" : "下载服务 Proto 并生成客户端，通过 unary RPC 调用。平台将 message 转换为业务函数的 Python 参数，并在响应中返回执行信息。"}</p>
-          <div class="api-overview-grid"><div><span>鉴权</span><code>{isRest ? "Authorization: Bearer <API_TOKEN>" : "authorization: Bearer <API_TOKEN>"}</code><p>{isRest ? "放在 HTTP 请求头中。" : "放在每次调用的 metadata 中。"}由管理员在控制台创建 API Token；登录 Cookie 不能替代 Token。</p></div><div><span>{isRest ? "HTTP Base URL" : "gRPC 连接地址"}</span><code>{isRest ? origin : "host:port"}</code><p>{isRest ? "所有业务接口使用 POST 和 application/json。" : "本地默认 50051；K8s 内网通常 30551；TLS 入口通常 443。向管理员确认实际地址。"} 不可信网络使用 {isRest ? "HTTPS" : "TLS"}。</p></div></div>
+          <div class="api-overview-grid"><div><span>鉴权</span><code>{isRest ? "Authorization: Bearer <API_TOKEN>" : "authorization: Bearer <API_TOKEN>"}</code><p>{isRest ? "放在 HTTP 请求头中。" : "放在每次调用的 metadata 中。"}由管理员在控制台创建 API Token；登录 Cookie 不能替代 Token。</p></div><div><span>{isRest ? "HTTP Base URL" : "gRPC 连接地址"}</span><code>{isRest ? origin : "host:port"}</code><p>{isRest ? "同步调用用 POST，异步注册用 PUT。请求体均为 JSON。" : "本地默认 50051；K8s 内网通常 30551；TLS 入口通常 443。向管理员确认实际地址。"} 不可信网络使用 {isRest ? "HTTPS" : "TLS"}。</p></div></div>
         </section>
 
         <section id="endpoints" class="api-section">
@@ -133,14 +133,32 @@ const ApiDocs: Component = () => {
           <p class="api-copy">{isRest ? "业务返回值始终位于 result；执行状态和日志位于响应顶层。HTTP 200 仍需检查 status。" : endpoint().response_schema.type === "Struct" ? "结构化返回值的字段直接放在 response 顶层；execution 是平台保留的执行信息字段。" : "标量和列表返回值放在 response.result；执行信息放在 response.execution。"}</p>
           <CodeBlock title={isRest ? "成功响应示例" : "成功 response · ProtoJSON 展示"} language="json" code={JSON.stringify(responseSample(service(), endpoint(), transport), null, 2)} />
           <p class="api-caption">仅展示返回结构；示例值不是对当前接口的真实调用结果。{!isRest && " ProtoJSON 工具默认可能省略零值、空值字段。"}</p>
+          <p class="api-copy">标准输出和错误输出默认合计上限 64 KiB，超限时 logs_truncated 为 true。{isRest ? "错误详情见 error_detail（兼容旧响应模式时省略）。" : "错误详情附在 execution.logs 的最后一条 STDERR 中。"}错误详情另限 16 KiB。管理端只保留调用元数据和错误摘要。</p>
           <details class="api-details"><summary>{isRest ? "响应执行信息字段" : "execution message 字段"}</summary><div class="api-table-wrap"><table class="api-table"><thead><tr><th>字段</th><th>类型</th><th>含义</th></tr></thead><tbody><For each={executionFields}>{(row) => <tr><td><code>{row[0]}</code></td><td>{row[isRest ? 1 : 2]}</td><td>{row[3]}</td></tr>}</For><Show when={!isRest}><tr><td><code>endpoint</code></td><td>string</td><td>实际执行的接口 ID。</td></tr></Show></tbody></table></div></details>
         </section>
 
+        <section id="tasks" class="api-section">
+          <div class="api-section-title"><span class="api-step">02</span><div><h2>异步任务</h2><p>先保存业务单号对应的 UUID。断线后用同一个 Token 和 ID 查询，或按原协议补交原请求。</p></div></div>
+          <Show when={isRest} fallback={<>
+            <Show when={service().task_proto_bundle_url}><a class="button button--outline button--small" href={service().task_proto_bundle_url!}>下载任务 Proto 包</a></Show>
+            <p class="api-copy">注册时在 metadata 传一个 <code>pyscripts-task-id</code>。补交时保持原始 protobuf 字节一致。查询和取结果传 <code>TaskRef</code>。</p>
+          </>}>
+            <p class="api-copy">注册请求包含 service、endpoint 和 params。首次返回 201，重复提交返回 200。任务尚未完成时，取结果返回 202。</p>
+          </Show>
+          <div class="api-table-wrap"><table class="api-table"><tbody><For each={isRest ? [
+            ["注册", "PUT /v1/tasks/{task_id}"], ["查状态", "GET /v1/tasks/{task_id}"], ["取结果", "GET /v1/tasks/{task_id}/result"],
+          ] : [
+            ["注册", endpoint().grpc_submit_method], ["查状态", service().grpc_status_method ?? "/pyscripts.tasks.v1.TaskService/GetTaskStatus"], ["取结果", endpoint().grpc_result_method],
+          ]}>{(item) => <tr><th>{item[0]}</th><td><code>{item[1]}</code></td></tr>}</For></tbody></table></div>
+          <CodeBlock title="注册、轮询并读取结果" language="python" code={taskSample(service(), endpoint(), transport, origin)} />
+          <p class="api-copy">Ray 确认接收后返回注册结果。参数不会写入数据库或对象存储，网关重启后不会重跑。默认可重复读取结果 24 小时，状态和 ID 去重记录保留 7 天。异步任务需要私有 S3 存储。遇到 429、503 或断线，先用原 ID 查询。冲突、过期、结果写入失败或 OUTCOME_UNKNOWN 时停止自动重试。</p>
+        </section>
+
         <section id="errors" class="api-section">
-          <div class="api-section-title"><span class="api-step">02</span><div><h2>错误与执行状态</h2><p>先检查协议层错误，再检查业务执行状态。</p></div></div>
+          <div class="api-section-title"><span class="api-step">03</span><div><h2>错误与执行状态</h2><p>先检查协议层错误，再检查业务执行状态。</p></div></div>
           <p class="api-copy">服务端按接口的 <code>@hook(time_out=…)</code> 设置执行超时，未设置时使用全局默认值。超时会返回 <code>{isRest ? "HTTP 504" : "DEADLINE_EXCEEDED"}</code>。客户端的等待时间单独设置，请为网络传输预留时间。</p>
           <Show when={isRest} fallback={<><p class="api-copy">连接、鉴权和调度错误通过 <code>grpc.RpcError</code> 返回。业务函数失败也可能返回正常 response，此时 <code>execution.status = PYSCRIPTS_EXECUTION_STATUS_FAILED</code>（2），查看 <code>execution.error</code> 和 <code>execution.logs</code>。只有状态为 SUCCEEDED（1）时才能使用业务结果。</p><CodeBlock title="捕获 gRPC 协议错误" language="python" code={`# 在客户端调用处捕获协议错误（需已创建 stub、request 并导入 grpc、os）\ntry:\n    response = stub.${endpoint().grpc_method}(\n        request,\n        metadata=(("authorization", "Bearer " + os.environ["PYSCRIPTS_API_TOKEN"]),),\n        timeout=${endpoint().timeout_seconds != null ? `${endpoint().timeout_seconds} + 5,  # 示例中额外预留 5 秒` : "60,  # 示例值，按实际接口调整"}\n    )\nexcept grpc.RpcError as error:\n    print(error.code(), error.details())\n    raise`} /></>}>
-            <div class="api-table-wrap"><table class="api-table"><thead><tr><th>HTTP 状态</th><th>含义</th></tr></thead><tbody><For each={[["401", "API Token 缺失、错误或已撤销。"], ["404", "服务未运行、没有活动版本，或 REST 接口不存在。"], ["422", "参数类型、必填字段、范围或编码错误；detail[].loc 标识具体字段。"], ["502", "脚本执行链路发生异常。"], ["503", "运行环境暂时没有可用容量。"], ["504", "服务端执行超时。"], ["200 + FAILED", "业务函数失败或返回值不符合契约；result 为 null，日志保留。"]]}>{(row) => <tr><td><code>{row[0]}</code></td><td>{row[1]}</td></tr>}</For></tbody></table></div>
+            <div class="api-table-wrap"><table class="api-table"><thead><tr><th>HTTP 状态</th><th>含义</th></tr></thead><tbody><For each={[["401", "API Token 缺失、错误或已撤销。"], ["404", "服务未运行、没有活动版本，或 REST 接口不存在。"], ["422", "参数类型、必填字段、范围或编码错误；detail[].loc 标识具体字段。"], ["502", "脚本执行链路发生异常。"], ["503", "运行环境暂时没有可用容量。"], ["504", "服务端执行超时。"], ["200 + FAILED", "业务函数失败或返回值不符合契约；result 为 null，查看错误摘要。"]]}>{(row) => <tr><td><code>{row[0]}</code></td><td>{row[1]}</td></tr>}</For></tbody></table></div>
             <CodeBlock title="参数错误响应示例 · HTTP 422" language="json" code={JSON.stringify({ detail: [{ type: "contract_validation", loc: ["body", "items", 0, "quantity"], msg: "field is required" }] }, null, 2)} />
           </Show>
         </section>

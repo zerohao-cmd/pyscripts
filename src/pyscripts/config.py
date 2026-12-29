@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -123,6 +123,15 @@ class Settings(BaseSettings):
     object_store_connect_timeout_seconds: int = Field(default=10, ge=1)
     object_store_read_timeout_seconds: int = Field(default=120, ge=1)
 
+    sync_rest_task_id: bool = True
+    task_submission_enabled: bool = True
+    task_concurrency: int = Field(default=32, ge=1)
+    task_max_bytes: int = Field(default=4 * 1024 * 1024, ge=1024)
+    task_result_ttl_hours: int = Field(default=24, ge=1, le=87600)
+    task_dedup_ttl_hours: int = Field(default=168, ge=1, le=87600)
+    task_cleanup_interval_seconds: int = Field(default=300, ge=1, le=86400)
+    task_shutdown_seconds: float = Field(default=45, ge=0)
+
     grpc_enabled: bool = True
     grpc_host: str = "0.0.0.0"
     grpc_port: int = Field(default=50051, ge=0, le=65535)
@@ -138,6 +147,12 @@ class Settings(BaseSettings):
 
     serve_ui: bool = True
     ui_dist_path: Path = Path("ui/dist")
+
+    @model_validator(mode="after")
+    def check_task_retention(self):
+        if self.task_dedup_ttl_hours < self.task_result_ttl_hours:
+            raise ValueError("task_dedup_ttl_hours must cover task_result_ttl_hours")
+        return self
 
     @property
     def sqlalchemy_url(self) -> URL | str:

@@ -8,7 +8,7 @@ from typing import Any
 from packaging.version import Version
 from sc_hook import SDK_VERSION
 from sc_hook._config import CONFIG_PROTOCOL, SINGLE_CONFIG_PROTOCOL
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pyscripts import service_config as configs
@@ -38,8 +38,14 @@ from pyscripts.models import (
     ServiceConfigVersion,
     ServiceRelease,
     ServiceStatus,
+    TaskContract,
+    TaskPayload,
+    TaskRequest,
 )
-from pyscripts.runtime.output import CapturedLogChunk
+from pyscripts.runtime.output import (
+    error_summary,
+    trace_metadata,
+)
 from pyscripts.runtime.profiles import (
     RuntimeProfileCompatibilityError,
     validate_project_compatibility,
@@ -53,6 +59,7 @@ from pyscripts.schemas import (
     UpdateEndpointInvocationPolicyRequest,
     UpdateServiceRequest,
 )
+from pyscripts.tasks.payloads import discard
 
 
 class NotFoundError(LookupError):
@@ -84,6 +91,9 @@ class InvocationRecord:
     revision: str
     execution: InvocationExecution | None = None
     config_version: int | None = None
+    needs_reconciliation: bool | None = None
+    reconciled_at: datetime | None = None
+    reconciled_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,13 +213,15 @@ class PlatformRepository:
         return token
 
     async def validate_api_token(self, token_hash: str) -> bool:
-        token_id = await self.session.scalar(
+        return await self.api_token_id(token_hash) is not None
+
+    async def api_token_id(self, token_hash: str) -> uuid.UUID | None:
+        return await self.session.scalar(
             select(ApiAccessToken.id).where(
                 ApiAccessToken.token_hash == token_hash,
                 ApiAccessToken.revoked_at.is_(None),
             )
         )
-        return token_id is not None
 
     async def get_service(self, service_id: uuid.UUID) -> Service:
         service = await self.session.get(Service, service_id)
@@ -228,26 +240,38 @@ class PlatformRepository:
                 "active service cannot be deleted; stop it first"
             )
 
-        active_invocations = int(
-            await self.session.scalar(
-                select(func.count())
-                .select_from(Invocation)
-                .where(
-                    Invocation.service_id == service_id,
-                    Invocation.status.in_(
-                        [InvocationStatus.ACCEPTED, InvocationStatus.RUNNING]
-                    ),
-                )
+        blocked = list(await self.session.scalars(
+            select(Invocation.id)
+            .outerjoin(TaskRequest, TaskRequest.task_id == Invocation.id)
+            .where(
+                Invocation.service_id == service_id,
+                Invocation.status.in_((InvocationStatus.ACCEPTED, InvocationStatus.RUNNING))
+                | TaskRequest.needs_reconciliation.is_(True),
             )
-            or 0
-        )
-        if active_invocations:
+            .order_by(TaskRequest.needs_reconciliation.desc().nulls_last(), Invocation.created_at)
+            .limit(11)
+        ))
+        if blocked:
+            ids = ", ".join(map(str, blocked[:10]))
             raise InvalidTransitionError(
-                "service still has active invocations; wait for them to finish"
+                "service still has active invocations or tasks awaiting reconciliation: "
+                + ids + (" …" if len(blocked) > 10 else "")
             )
 
         invocation_ids = select(Invocation.id).where(
             Invocation.service_id == service_id
+        )
+        await discard(self.session, TaskPayload.task_id.in_(invocation_ids))
+        await self.session.execute(
+            update(TaskRequest).where(TaskRequest.task_id.in_(invocation_ids))
+            .values(deleted=True, formats=[], format_errors={}, service_name=None,
+                    revision=None, contract_id=None, result_expires_at=None, cleanup_at=None, error_code=None)
+            .execution_options(synchronize_session=False)
+        )
+        await self.session.execute(
+            delete(TaskContract).where(TaskContract.contract_id.in_(
+                select(ApiContract.id).where(ApiContract.service_id == service_id)
+            ))
         )
         revision_ids = select(Revision.id).where(Revision.service_id == service_id)
         await self.session.execute(
@@ -345,24 +369,11 @@ class PlatformRepository:
         await self.session.flush()
         return service
 
-    async def endpoint_invocation_retention_counts(
-        self,
-        service_id: uuid.UUID,
-        endpoint_ids: list[str],
-    ) -> dict[str, int]:
-        if not endpoint_ids:
-            return {}
-        rows = await self.session.execute(
-            select(
-                EndpointInvocationPolicy.endpoint_id,
-                EndpointInvocationPolicy.retention_count,
-            ).where(
-                EndpointInvocationPolicy.service_id == service_id,
-                EndpointInvocationPolicy.endpoint_id.in_(endpoint_ids),
-            )
+    async def endpoint_policies(self, service_id: uuid.UUID):
+        rows = await self.session.scalars(
+            select(EndpointInvocationPolicy).where(EndpointInvocationPolicy.service_id == service_id)
         )
-        configured = dict(rows.all())
-        return {endpoint_id: configured.get(endpoint_id, 100) for endpoint_id in endpoint_ids}
+        return {row.endpoint_id: row for row in rows}
 
     async def update_endpoint_invocation_policy(
         self,
@@ -396,11 +407,7 @@ class PlatformRepository:
             policy.retention_count = request.retention_count
             policy.updated_at = datetime.now(UTC)
         await self.session.flush()
-        await self._prune_endpoint_invocations(
-            service_id,
-            endpoint_id,
-            request.retention_count,
-        )
+        await self._prune_endpoint_invocations(service_id, endpoint_id, request.retention_count)
         return policy
 
     async def configure_service_webhook(
@@ -835,6 +842,11 @@ class PlatformRepository:
         self,
         service_id: uuid.UUID | None = None,
         limit: int = 100,
+        *,
+        offset: int = 0,
+        task_id: uuid.UUID | None = None,
+        status: InvocationStatus | None = None,
+        needs_reconciliation: bool | None = None,
     ) -> list[InvocationRecord]:
         statement = (
             select(
@@ -843,7 +855,11 @@ class PlatformRepository:
                 Revision.revision,
                 InvocationExecution,
                 ServiceConfigVersion.version,
+                TaskRequest.needs_reconciliation,
+                TaskRequest.reconciled_at,
+                TaskRequest.reconciled_by,
             )
+            .outerjoin(TaskRequest, TaskRequest.task_id == Invocation.id)
             .join(Service, Service.id == Invocation.service_id)
             .join(Revision, Revision.id == Invocation.revision_id)
             .outerjoin(
@@ -854,9 +870,18 @@ class PlatformRepository:
                 ServiceConfigVersion,
                 ServiceConfigVersion.id == InvocationExecution.config_version_id,
             )
-            .order_by(Invocation.created_at.desc(), Invocation.started_at.desc())
-            .limit(limit)
+            .order_by(Invocation.created_at.desc(), Invocation.started_at.desc(), Invocation.id.desc())
+            .offset(offset).limit(limit)
         )
+        if task_id:
+            statement = statement.where(Invocation.id == task_id)
+        if status:
+            statement = statement.where(Invocation.status == status)
+        if needs_reconciliation is not None:
+            statement = statement.where(
+                TaskRequest.needs_reconciliation.is_(True) if needs_reconciliation
+                else TaskRequest.needs_reconciliation.is_not(True)
+            )
         if service_id is not None:
             if await self.session.get(Service, service_id) is None:
                 raise NotFoundError("service does not exist")
@@ -914,14 +939,13 @@ class PlatformRepository:
             .order_by(ApiContract.created_at.desc())
             .limit(1)
         )
-        if latest_contract is not None:
-            if Version(published.contract_version) <= Version(
-                latest_contract.contract_version
-            ):
-                raise InvalidTransitionError(
-                    "a changed schema requires a contract version newer than "
-                    f"{latest_contract.contract_version}"
-                )
+        if latest_contract is not None and Version(published.contract_version) <= Version(
+            latest_contract.contract_version
+        ):
+            raise InvalidTransitionError(
+                "a changed schema requires a contract version newer than "
+                f"{latest_contract.contract_version}"
+            )
 
         contract = ApiContract(
             service_id=service_id,
@@ -1579,6 +1603,7 @@ class PlatformRepository:
         target: ResolvedEndpoint,
         *,
         transport: str,
+        task_id: uuid.UUID | None = None,
     ) -> Invocation:
         if target.config_schema and (
             not target.config_snapshot
@@ -1592,8 +1617,10 @@ class PlatformRepository:
             revision_id=target.revision_id,
             endpoint_id=target.endpoint_id,
             transport=transport,
-            status=InvocationStatus.RUNNING,
-            started_at=datetime.now(UTC),
+            id=task_id,
+            async_task=task_id is not None,
+            status=InvocationStatus.ACCEPTED if task_id else InvocationStatus.RUNNING,
+            started_at=None if task_id else datetime.now(UTC),
         )
         self.session.add(invocation)
         await self.session.flush()
@@ -1628,9 +1655,8 @@ class PlatformRepository:
                 )
                 .where(
                     InvocationExecution.environment_digest == environment_digest,
-                    Invocation.status.in_(
-                        [InvocationStatus.ACCEPTED, InvocationStatus.RUNNING]
-                    ),
+                    Invocation.status.in_([InvocationStatus.ACCEPTED, InvocationStatus.RUNNING])
+                    | Invocation.id.in_(select(TaskRequest.task_id).where(TaskRequest.needs_reconciliation)),
                 )
             )
             or 0
@@ -1642,46 +1668,23 @@ class PlatformRepository:
         status: InvocationStatus,
         error: str | None = None,
         *,
-        logs: tuple[CapturedLogChunk, ...] = (),
-        log_bytes: int = 0,
-        logs_truncated: bool = False,
         service_calls: list[dict] | None = None,
     ) -> None:
         invocation = await self.session.get(Invocation, invocation_id)
         if invocation is None:
             raise NotFoundError("invocation does not exist")
         invocation.status = status
-        invocation.error = error
+        invocation.error = error_summary(error)
         invocation.finished_at = datetime.now(UTC)
-        execution = await self.session.get(InvocationExecution, invocation_id)
-        if execution is not None:
-            execution.log_bytes = log_bytes
-            execution.logs_truncated = logs_truncated
-            if service_calls:
-                execution.service_calls = service_calls
-        if logs:
-            self.session.add_all(
-                InvocationLog(
-                    invocation_id=invocation_id,
-                    sequence=chunk.sequence,
-                    stream=chunk.stream,
-                    content=chunk.content,
-                    emitted_at=chunk.emitted_at,
-                )
-                for chunk in logs
+        # Output is delivered only with the result. Keep the old logs table
+        # readable until historical invocations are pruned.
+        if service_calls:
+            await self.session.execute(
+                update(InvocationExecution)
+                .where(InvocationExecution.invocation_id == invocation_id)
+                .values(service_calls=trace_metadata(service_calls))
             )
         await self.session.flush()
-        retention_count = await self.session.scalar(
-            select(EndpointInvocationPolicy.retention_count).where(
-                EndpointInvocationPolicy.service_id == invocation.service_id,
-                EndpointInvocationPolicy.endpoint_id == invocation.endpoint_id,
-            )
-        )
-        await self._prune_endpoint_invocations(
-            invocation.service_id,
-            invocation.endpoint_id,
-            retention_count or 100,
-        )
 
     async def _prune_endpoint_invocations(
         self,
@@ -1702,9 +1705,10 @@ class PlatformRepository:
                     Invocation.service_id == service_id,
                     Invocation.endpoint_id == endpoint_id,
                     Invocation.status.in_(terminal_statuses),
+                    Invocation.async_task.is_(False),
                 )
                 .order_by(Invocation.started_at.desc(), Invocation.id.desc())
-                .offset(retention_count)
+                .offset(retention_count).limit(1000)
             )
         )
         if stale_ids:

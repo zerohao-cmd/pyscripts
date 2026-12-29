@@ -196,12 +196,16 @@ export const api = {
     request<Service>(`/admin/services/${serviceId}/stop`, { method: "POST" }),
   startService: (serviceId: string) =>
     request<Service>(`/admin/services/${serviceId}/start`, { method: "POST" }),
+  searchInvocations: (params: URLSearchParams, signal: AbortSignal) =>
+    request<Invocation[]>(`/admin/invocations?${params}`, {signal}),
   invocations: (limit = 100) =>
     request<Invocation[]>(`/admin/invocations?limit=${limit}`),
   serviceInvocations: (serviceId: string, limit = 100) =>
     request<Invocation[]>(
       `/admin/services/${serviceId}/invocations?limit=${limit}`,
     ),
+  reconcileTask: (id: string) =>
+    request<void>('/admin/tasks/' + id + '/reconcile', { method: "POST" }),
   invocationLogs: (invocationId: string, afterSequence = -1) =>
     request<InvocationLog[]>(
       `/admin/invocations/${invocationId}/logs?after_sequence=${afterSequence}`,

@@ -15,7 +15,11 @@ from typing import Any, NamedTuple
 import ray
 
 from pyscripts.contracts.validation import ContractValidationError, validate_native
-from pyscripts.runtime.directory import PoolOverloadedError, ProfilePoolScheduler
+from pyscripts.runtime.directory import (
+    PoolOverloadedError,
+    ProfilePoolScheduler,
+    TaskSlot,
+)
 from pyscripts.runtime.loader import EndpointDefinition
 from pyscripts.runtime.output import ExecutionOutcome
 from pyscripts.runtime.target import ResolvedEndpoint, ServiceDispatch, ServiceReply
@@ -58,7 +62,6 @@ class _Root:
     pinned: dict[str, dict[str, ResolvedEndpoint]] = field(default_factory=dict)
     pin_keys: list[VersionKey] = field(default_factory=list)
     trace: list[dict] = field(default_factory=list)
-    log_bytes: int = 0
 
 
 @dataclass
@@ -104,6 +107,8 @@ class ServiceRouter:
         self.registry = registry
         self.scheduler = ProfilePoolScheduler(settings, _SignedArtifacts())
         self.scheduler.start()
+        self.reservations: dict[str, tuple[ResolvedEndpoint, uuid.UUID, TaskSlot, asyncio.TimerHandle]] = {}
+        self.results: dict[str, asyncio.Task] = {}
         self.roots: dict[uuid.UUID, _Root] = {}
         self.callers: dict[str, _Caller] = {}
         # Only scalar identifiers and timestamps. Never export routes, call
@@ -112,7 +117,6 @@ class ServiceRouter:
         self.inflight: dict[
             tuple[VersionKey, str], dict[uuid.UUID, tuple[uuid.UUID, float]]
         ] = {}
-        self.max_log_bytes = settings.invocation_log_max_bytes
         self.invocation_timeout_seconds = settings.invocation_timeout_seconds
         self.retiring: set[str] = set()
 
@@ -183,12 +187,65 @@ class ServiceRouter:
             for t in endpoints.values()
         )
 
+    async def admit(self, owner, target, request_id):
+        """Reserve only. An abandoned RPC can never start the business hook."""
+        self._check_owner(owner)
+        slot = await self.scheduler.reserve_task(target, request_id)
+        ticket = secrets.token_urlsafe(32)
+        timer = asyncio.get_running_loop().call_later(
+            min(10, self.scheduler.settings.actor_lease_ttl_seconds * 0.8),
+            lambda: asyncio.create_task(self.release(owner, ticket)),
+        )
+        self.reservations[ticket] = (target, request_id, slot, timer)
+        return ticket
+
+    async def release(self, owner, ticket):
+        self._check_owner(owner)
+        item = self.reservations.pop(ticket, None)
+        if item:
+            item[3].cancel()
+            await item[2].release()
+
+    async def execute_reserved(self, owner, ticket, payload, grpc, deadline):
+        self._check_owner(owner)
+        item = self.reservations.pop(ticket, None)
+        if not item:
+            raise PoolOverloadedError("reservation expired before dispatch")
+        target, request_id, slot, timer = item
+        timer.cancel()
+
+        async def run():
+            try:
+                return await self.execute(owner, target, request_id, payload, grpc, deadline, slot=slot)
+            finally:
+                await slot.release()
+
+        # The caller gets an explicit acknowledgement as soon as Ray owns the
+        # input and the reservation has been consumed, independent of execution.
+        job = asyncio.create_task(run())
+        self.results[ticket] = job
+        job.add_done_callback(lambda done: self._completed(ticket, done))
+
+    def _completed(self, ticket, job):
+        if not job.cancelled():
+            job.exception()  # retrieve even when the gateway lost the acknowledgement
+        if ticket in self.results:
+            asyncio.get_running_loop().call_later(30, self.results.pop, ticket, None)
+
+    async def wait_result(self, owner, ticket):
+        self._check_owner(owner)
+        job = self.results.pop(ticket)
+        return await asyncio.shield(job)
+
     async def close(self, owner: str) -> None:
         self._check_owner(owner)
-        tasks = [root.task for root in self.roots.values()]
+        tasks = {root.task for root in self.roots.values()} | set(self.results.values())
+        self.results.clear()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for ticket in list(self.reservations):
+            await self.release(owner, ticket)
         await self.scheduler.close()
 
     async def cancel(self, owner: str, request_id: uuid.UUID) -> list[dict] | None:
@@ -196,8 +253,11 @@ class ServiceRouter:
         root = self.roots.get(request_id)
         if root is None:
             return None
-        root.task.cancel()
+        if not root.task.cancelling():
+            root.task.cancel()
         await asyncio.gather(root.task, return_exceptions=True)
+        if not root.task.cancelled():
+            return None
         return root.trace
 
     async def execute(
@@ -208,6 +268,7 @@ class ServiceRouter:
         payload: Any,
         grpc: bool,
         deadline: float,
+        slot: TaskSlot | None = None,
     ) -> tuple[ExecutionOutcome, list]:
         self._check_owner(owner)
         if request_id in self.roots:
@@ -218,12 +279,15 @@ class ServiceRouter:
         root = _Root(time.monotonic() + remaining, asyncio.current_task(), request_id)
         self.roots[request_id] = root
         try:
-            async with asyncio.timeout(remaining):
+            # Gateway owns the execution timeout. Keep a fallback watchdog
+            # for lost clients without racing explicit cancellation.
+            async with asyncio.timeout(remaining + (10 if slot else 0)):
                 result = await self._dispatch(
                     _Caller(root, request_id, (target.service_id,), 0, root.deadline),
                     target,
                     payload,
                     grpc,
+                    slot=slot,
                 )
             return result, root.trace
         finally:
@@ -239,14 +303,16 @@ class ServiceRouter:
         target: ResolvedEndpoint,
         payload: Any,
         grpc: bool = False,
+        slot: TaskSlot | None = None,
     ) -> ExecutionOutcome:
+        admission = {"slot": slot} if slot else {}
         if target.task_type == "compute":
             if grpc:
                 return await self.scheduler.execute_grpc(
-                    target, caller.request_id, payload
+                    target, caller.request_id, payload, **admission
                 )
             return await self.scheduler.execute(
-                target, caller.request_id, payload, internal_depth=caller.depth
+                target, caller.request_id, payload, internal_depth=caller.depth, **admission
             )
 
         # Only the router chooses caller identity and lineage. A user-provided
@@ -260,7 +326,7 @@ class ServiceRouter:
         try:
             operation = self.scheduler.execute_grpc if grpc else self.scheduler.execute
             return await operation(
-                target, caller.request_id, payload, dispatch=dispatch
+                target, caller.request_id, payload, dispatch=dispatch, **admission
             )
         finally:
             self.callers.pop(token, None)
@@ -441,25 +507,7 @@ class ServiceRouter:
             del calls[call_id]
             if not calls:
                 del self.inflight[group]
-        # Child logs are administrator-only and bounded across the whole tree.
-        logs = []
-        for chunk in outcome.logs:
-            remaining = self.max_log_bytes - root.log_bytes
-            if remaining <= 0:
-                entry["logs_truncated"] = True
-                break
-            data = chunk.content.replace("\x00", "�").encode("utf-8", "replace")
-            if len(data) > remaining:
-                entry["logs_truncated"] = True
-                data = data[:remaining]
-            logs.append(
-                {"stream": chunk.stream, "content": data.decode("utf-8", "ignore")}
-            )
-            root.log_bytes += len(data)
-        if outcome.logs_truncated:
-            entry["logs_truncated"] = True
-        if logs:
-            entry["logs"] = logs
+        # Never copy another service's stdout into the caller or its audit trace.
         if not outcome.succeeded:
             return ServiceReply(code="CHILD_FAILED", message="target Hook failed")
         try:

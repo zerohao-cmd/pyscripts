@@ -8,6 +8,7 @@ import math
 import time
 import uuid
 from collections import Counter, deque
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from pyscripts.storage import ArtifactStore
 
 logger = logging.getLogger(__name__)
+ACTOR_PROTOCOL_VERSION = 16
 
 
 class PoolOverloadedError(RuntimeError):
@@ -41,6 +43,29 @@ class ActorCandidate:
 class LeaseAssignment:
     actor: Any
     lease_id: str
+
+
+class CancellationUnconfirmed(RuntimeError):
+    """Ray did not acknowledge that a dispatched operation has stopped."""
+
+
+@dataclass(slots=True)
+class TaskSlot:
+    assignment: LeaseAssignment | None = None
+    compute: asyncio.BoundedSemaphore | None = None
+
+    async def release(self):
+        if self.compute:
+            self.compute.release()
+            self.compute = None
+        if self.assignment:
+            assignment, self.assignment = self.assignment, None
+            try:
+                async with asyncio.timeout(3):
+                    await assignment.actor.cancel_reservation.remote(assignment.lease_id)
+            except (RayError, TimeoutError, RuntimeError, ValueError):
+                # Unconsumed reservations also expire at the actor.
+                logger.warning("IO reservation release deferred to lease expiry")
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +264,49 @@ class ProfilePoolScheduler:
             ],
         }
 
+    async def _compute_slot(self, profile, target):
+        limit = self._compute_limits.setdefault(
+            profile.key,
+            asyncio.BoundedSemaphore(
+                self.settings.compute_max_pending_per_profile
+            ),
+        )
+        try:
+            await asyncio.wait_for(
+                limit.acquire(),
+                timeout=self.settings.actor_queue_timeout_seconds,
+            )
+        except TimeoutError as error:
+            raise PoolOverloadedError(
+                f"runtime profile {target.runtime_profile!r} compute queue is full"
+            ) from error
+
+        return limit
+
+    async def reserve_task(self, target, request_id) -> TaskSlot:
+        try:
+            async with asyncio.timeout(self.settings.actor_queue_timeout_seconds):
+                if target.task_type == "compute":
+                    await self._ensure_ray()
+                    limit = await self._compute_slot(self._register_profile(target), target)
+                    return TaskSlot(compute=limit)
+                return TaskSlot(assignment=await self.reserve(target, request_id))
+        except TimeoutError as exc:
+            raise PoolOverloadedError("task admission timed out") from exc
+
+    @asynccontextmanager
+    async def task_admission(self, target, request_id, payload):
+        slot = await self.reserve_task(target, request_id)
+        try:
+            operation = self.execute_grpc if isinstance(payload, bytes) else self.execute
+            async def execute(accepted):
+                accepted()
+                return await operation(target, request_id, payload, slot=slot)
+
+            yield execute
+        finally:
+            await slot.release()
+
     async def execute(
         self,
         target: ResolvedEndpoint,
@@ -246,6 +314,7 @@ class ProfilePoolScheduler:
         params: dict[str, Any],
         *,
         dispatch: ServiceDispatch | None = None,
+        slot: TaskSlot | None = None,
         internal_depth: int = 0,
     ) -> Any:
         if target.task_type == "compute":
@@ -255,15 +324,17 @@ class ProfilePoolScheduler:
                 params,
                 transport="internal" if internal_depth else "http",
                 internal_depth=internal_depth,
+                slot=slot,
             )
         artifact_uri = self.artifact_store.distribution_uri(target.artifact_uri)
-        assignment = await self.reserve(target, request_id, bool(dispatch and dispatch.depth))
+        assignment = slot.assignment if slot else await self.reserve(target, request_id, bool(dispatch and dispatch.depth))
         execution_started = time.monotonic()
         reference = assignment.actor.execute.remote(
             assignment.lease_id,
             target.endpoint_id,
             {
                 "request_id": str(request_id),
+                "_async_task": target.async_task,
                 "service": target.service_name,
                 "revision": target.revision,
                 "endpoint": target.endpoint_id,
@@ -282,10 +353,14 @@ class ProfilePoolScheduler:
                 else {}
             ),
         )
+        if slot:
+            slot.assignment = None
         try:
             return self._outcome(await reference)
-        except BaseException:
-            await self._cancel_io_assignment(assignment)
+        except BaseException as error:
+            cancelled = await self._cancel_io_assignment(assignment)
+            if target.async_task and isinstance(error, asyncio.CancelledError) and not cancelled:
+                raise CancellationUnconfirmed("IO cancellation not confirmed") from error
             raise
         finally:
             self._record_duration(
@@ -300,6 +375,7 @@ class ProfilePoolScheduler:
         payload: bytes,
         *,
         dispatch: ServiceDispatch | None = None,
+        slot: TaskSlot | None = None,
     ) -> ExecutionOutcome:
         if target.task_type == "compute":
             result = await self._execute_compute(
@@ -307,19 +383,21 @@ class ProfilePoolScheduler:
                 request_id,
                 payload,
                 transport="grpc",
+                slot=slot,
             )
             outcome = self._outcome(result)
-            if outcome.succeeded and not isinstance(outcome.value, bytes):
+            if outcome.succeeded and not target.async_task and not isinstance(outcome.value, bytes):
                 raise TypeError("gRPC compute task returned a non-bytes result")
             return outcome
         artifact_uri = self.artifact_store.distribution_uri(target.artifact_uri)
-        assignment = await self.reserve(target, request_id)
+        assignment = slot.assignment if slot else await self.reserve(target, request_id)
         execution_started = time.monotonic()
         reference = assignment.actor.execute_grpc.remote(
             assignment.lease_id,
             target.endpoint_id,
             {
                 "request_id": str(request_id),
+                "_async_task": target.async_task,
                 "service": target.service_name,
                 "revision": target.revision,
                 "endpoint": target.endpoint_id,
@@ -338,14 +416,18 @@ class ProfilePoolScheduler:
                 else {}
             ),
         )
+        if slot:
+            slot.assignment = None
         try:
             result = await reference
             outcome = self._outcome(result)
-            if outcome.succeeded and not isinstance(outcome.value, bytes):
+            if outcome.succeeded and not target.async_task and not isinstance(outcome.value, bytes):
                 raise TypeError("gRPC actor returned a non-bytes result")
             return outcome
-        except BaseException:
-            await self._cancel_io_assignment(assignment)
+        except BaseException as error:
+            cancelled = await self._cancel_io_assignment(assignment)
+            if target.async_task and isinstance(error, asyncio.CancelledError) and not cancelled:
+                raise CancellationUnconfirmed("IO cancellation not confirmed") from error
             raise
         finally:
             self._record_duration(
@@ -353,16 +435,17 @@ class ProfilePoolScheduler:
                 time.monotonic() - execution_started,
             )
 
-    async def _cancel_io_assignment(self, assignment: LeaseAssignment) -> None:
+    async def _cancel_io_assignment(self, assignment: LeaseAssignment) -> bool:
         try:
             # Do not kill a shared actor. Its per-lease task owns cascading
             # cancellation and release; bound cleanup for uncooperative code.
-            await asyncio.shield(asyncio.wait_for(
+            return await asyncio.shield(asyncio.wait_for(
                 assignment.actor.cancel_execution.remote(assignment.lease_id),
                 timeout=5.0,
             ))
         except Exception:
             logger.exception("failed to cancel IO execution: lease=%s", assignment.lease_id)
+            return False
 
     async def reserve(
         self,
@@ -439,25 +522,12 @@ class ProfilePoolScheduler:
         payload: dict[str, Any] | bytes,
         *,
         transport: str,
+        slot: TaskSlot | None = None,
         internal_depth: int = 0,
     ) -> Any:
         profile = self._register_profile(target)
         await self._ensure_ray()
-        limit = self._compute_limits.setdefault(
-            profile.key,
-            asyncio.BoundedSemaphore(
-                self.settings.compute_max_pending_per_profile
-            ),
-        )
-        try:
-            await asyncio.wait_for(
-                limit.acquire(),
-                timeout=self.settings.actor_queue_timeout_seconds,
-            )
-        except TimeoutError as error:
-            raise PoolOverloadedError(
-                f"runtime profile {target.runtime_profile!r} compute queue is full"
-            ) from error
+        limit = None if slot else await self._compute_slot(profile, target)
 
         runtime_env = copy.deepcopy(profile.runtime_env)
         options: dict[str, Any] = {
@@ -503,6 +573,7 @@ class ProfilePoolScheduler:
                 endpoint_id=target.endpoint_id,
                 context={
                     "request_id": str(request_id),
+                    "_async_task": target.async_task,
                     "service": target.service_name,
                     "revision": target.revision,
                     "endpoint": target.endpoint_id,
@@ -524,7 +595,13 @@ class ProfilePoolScheduler:
                 invocation_log_chunk_bytes=self.settings.invocation_log_chunk_bytes,
                 capture_stderr=self.settings.capture_stderr,
             )
-            result = await reference
+            if target.async_task:
+                # Keep the local future alive until the Ray worker acknowledges
+                # termination. ray.cancel() itself only sends a request.
+                pending = asyncio.ensure_future(reference)
+                result = await asyncio.shield(pending)
+            else:
+                result = await reference
             if isinstance(result, ComputeTaskResult):
                 self._remember_compute_warm_node(profile.key, result.node_id)
                 return self._outcome(result.value)
@@ -533,9 +610,19 @@ class ProfilePoolScheduler:
         except asyncio.CancelledError:
             if reference is not None:
                 ray.cancel(reference, force=True)
+                if target.async_task:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(pending), 3)
+                    except (ray.exceptions.TaskCancelledError, ray.exceptions.WorkerCrashedError):
+                        pass
+                    except (TimeoutError, RayError, asyncio.CancelledError) as exc:
+                        raise CancellationUnconfirmed("Compute termination not confirmed") from exc
+                    else:
+                        raise CancellationUnconfirmed("Compute completed during cancellation") from None
             raise
         finally:
-            limit.release()
+            if limit:
+                limit.release()
 
     def _register_profile(self, target: ResolvedEndpoint) -> PoolProfile:
         key = target.environment_digest or target.runtime_profile
@@ -716,7 +803,7 @@ class ProfilePoolScheduler:
             f"pyscripts-runtime-{digest}-{replica}",
             *(
                 f"pyscripts-runtime-v{version}-{digest}-{replica}"
-                for version in range(2, 14)
+                for version in range(2, ACTOR_PROTOCOL_VERSION)
             ),
         )
 
@@ -1148,6 +1235,6 @@ class ProfilePoolScheduler:
     @staticmethod
     def _actor_name(runtime_profile: str, replica: int) -> str:
         digest = hashlib.sha256(runtime_profile.encode("utf-8")).hexdigest()[:20]
-        # V14 carries immutable service and revision IDs through nested calls.
+        # V16 delivers bounded output and sanitized errors with the result.
         # Drain older detached actors before they can receive the new protocol.
-        return f"pyscripts-runtime-v14-{digest}-{replica}"
+        return f"pyscripts-runtime-v{ACTOR_PROTOCOL_VERSION}-{digest}-{replica}"

@@ -9,7 +9,14 @@ from urllib.parse import urlsplit, urlunsplit
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
-from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    computed_field,
+    field_validator,
+    model_validator,
+)
 from sc_hook._config import MAX_FIELDS, check_schema, check_values
 
 from pyscripts.runtime.target import manifest_timeout
@@ -532,7 +539,7 @@ class RuntimeProfileSpecRequest(BaseModel):
         try:
             parsed = urlsplit(value)
             hostname = parsed.hostname
-            parsed.port
+            _ = parsed.port  # urlsplit defers invalid port errors until access.
         except ValueError as error:
             raise ValueError("pip_index_url is not a valid URL") from error
         if (
@@ -734,6 +741,10 @@ class WebhookConfigResponse(BaseModel):
 
 
 class InvocationListItemResponse(BaseModel):
+    async_task: bool = False
+    needs_reconciliation: bool = False
+    reconciled_at: datetime | None = None
+    reconciled_by: str | None = None
     config_version_id: uuid.UUID | None = None
     config_version: int | None = None
     id: uuid.UUID
@@ -771,7 +782,7 @@ class ExecutionLogResponse(BaseModel):
     emitted_at: datetime
 
 
-class InvocationResponse(BaseModel):
+class LegacyInvocationResponse(BaseModel):
     request_id: uuid.UUID
     service: str
     revision: str
@@ -781,6 +792,15 @@ class InvocationResponse(BaseModel):
     logs: list[ExecutionLogResponse] = Field(default_factory=list)
     log_bytes: int = 0
     logs_truncated: bool = False
+
+
+class InvocationResponse(LegacyInvocationResponse):
+    error_detail: str | None = None
+
+    @computed_field
+    @property
+    def task_id(self) -> uuid.UUID:
+        return self.request_id
 
 
 class ContractResponse(BaseModel):
@@ -793,6 +813,7 @@ class ContractResponse(BaseModel):
     proto_bundle_digest: str
     methods: list[str]
     proto_bundle_url: str
+    task_proto_bundle_url: str | None = None
 
 
 class AdminSessionResponse(BaseModel):
@@ -838,6 +859,9 @@ class PublicEndpointResponse(BaseModel):
     rest_path: str | None = None
     grpc_service: str | None = None
     grpc_method: str | None = None
+    grpc_submit_method: str | None = None
+    grpc_result_method: str | None = None
+    rest_task_path: str | None = None
 
 
 class PublicServiceResponse(BaseModel):
@@ -845,3 +869,5 @@ class PublicServiceResponse(BaseModel):
     revision: str
     endpoints: list[PublicEndpointResponse]
     grpc_contract_url: str | None = None
+    task_proto_bundle_url: str | None = None
+    grpc_status_method: str = "/pyscripts.tasks.v1.TaskService/GetTaskStatus"

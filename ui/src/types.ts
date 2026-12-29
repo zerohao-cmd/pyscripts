@@ -55,7 +55,8 @@ export interface Endpoint {
   grpc?: GrpcEndpoint | null;
   num_cpus?: number | null;
   num_gpus?: number | null;
-  log_retention_count?: number;
+  $invocation_policy?: Pick<EndpointInvocationPolicy, "retention_count">;
+  log_retention_count?: number | Record<string, unknown>;
   time_out?: number | Record<string, unknown>;
   $time_out?: number;
   [parameter: string]: unknown;
@@ -93,6 +94,10 @@ export interface ServiceDetail extends Service {
 }
 
 export interface Invocation {
+  async_task?: boolean;
+  needs_reconciliation?: boolean;
+  reconciled_by?: string | null;
+  reconciled_at?: string | null;
   config_version?: number | null;
   config_version_id?: string | null;
   id: string;
@@ -166,6 +171,9 @@ export interface PublicEndpoint {
   rest_path: string | null;
   grpc_service: string | null;
   grpc_method: string | null;
+  grpc_submit_method?: string | null;
+  grpc_result_method?: string | null;
+  rest_task_path?: string | null;
 }
 
 export interface PublicService {
@@ -173,6 +181,8 @@ export interface PublicService {
   revision: string;
   endpoints: PublicEndpoint[];
   grpc_contract_url: string | null;
+  task_proto_bundle_url?: string | null;
+  grpc_status_method?: string;
 }
 
 export interface RuntimeProfileVersion {
@@ -346,6 +356,9 @@ export interface RuntimeSummary {
   active_versions: number;
   draining_versions: number;
   longest_seconds: number;
+  queued: number;
+  running: number;
+  longest_queue_seconds: number;
 }
 
 export interface RuntimeEndpoint {
@@ -353,6 +366,9 @@ export interface RuntimeEndpoint {
   transport: "REST" | "GRPC" | "SERVICE" | "LEGACY";
   count: number;
   longest_seconds: number;
+  queued: number;
+  running: number;
+  longest_queue_seconds: number;
   timeout_seconds: number;
 }
 
@@ -368,6 +384,9 @@ export interface RuntimeVersion {
   cross_service: number | null;
   pinned_roots: number | null;
   longest_seconds: number;
+  queued: number;
+  running: number;
+  longest_queue_seconds: number;
   endpoints: RuntimeEndpoint[];
 }
 
@@ -396,6 +415,16 @@ export interface PoolSample {
 }
 
 export interface RuntimeOverview extends RuntimeSnapshot {
+  needs_reconciliation: number;
+  dispatcher?: {
+    healthy: boolean;
+    cleanup_healthy: boolean;
+    storage_enabled: boolean;
+    submission_enabled: boolean;
+    last_dispatch_at: string | null;
+    last_success: Record<string, string>;
+    failures: Record<string, number>;
+  };
   services: RuntimeSummary[];
   pools: PoolSample[];
   pool_interval_seconds: number;

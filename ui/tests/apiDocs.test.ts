@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   demoEndpoint, demoService, emptyArrowStream,
-  requestSample, responseSample, sampleValue, schemaRows, typeMappings, protocolType,
+  taskSample, requestSample, responseSample, sampleValue, schemaRows, typeMappings, protocolType,
 } from "../src/apiDocExamples";
 
 const structured = {
@@ -13,6 +13,17 @@ const structured = {
 };
 
 describe("API documentation examples", () => {
+  test("task examples reuse the saved ID and the selected service methods", () => {
+    const rest = taskSample(demoService, demoEndpoint, "rest", "http://localhost");
+    expect(rest).toContain('os.environ["TASK_ID"]');
+    expect(rest).toContain('http://localhost/v1/tasks/');
+    expect(rest).toContain('"params":{"x":1,"y":1}');
+    const grpc = taskSample(demoService, demoEndpoint, "grpc", "");
+    expect(grpc).toContain("jobs.SubmitAdd(");
+    expect(grpc).toContain("control.GetTaskStatus(");
+    expect(grpc).toContain("jobs.GetAddResult(");
+    expect(grpc).toContain("pyscripts-task-id");
+  });
   test("REST uses flat parameters, including empty requests", () => {
     expect(requestSample(demoEndpoint, "rest")).toEqual({ x: 1, y: 1 });
     expect(requestSample({ ...demoEndpoint, parameters: {} }, "rest")).toEqual({});

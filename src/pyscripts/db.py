@@ -20,7 +20,10 @@ from pyscripts.models import (
     RevisionRuntimeProfile,
     Service,
     ServiceRelease,
+    TaskRequest,
     inflight_index,
+    recent_history_index,
+    sync_history_index,
 )
 
 
@@ -44,6 +47,8 @@ async def create_schema(engine: AsyncEngine) -> None:
 
 def _create_and_upgrade_schema(connection: Connection) -> None:
     Base.metadata.create_all(connection)
+    # The unique constraint already provides the same ordered index.
+    connection.exec_driver_sql("DROP INDEX IF EXISTS ix_invocation_logs_invocation_sequence")
     # create_all skips indexes on tables that already exist.
     inflight_index.create(connection, checkfirst=True)
     session_columns = {
@@ -176,6 +181,13 @@ def _create_and_upgrade_schema(connection: Connection) -> None:
     invocation_columns = {
         column["name"] for column in inspect(connection).get_columns("invocations")
     }
+    if "async_task" not in invocation_columns:
+        connection.exec_driver_sql(
+            "ALTER TABLE invocations ADD COLUMN async_task BOOLEAN NOT NULL DEFAULT FALSE"
+        )
+    sync_history_index.create(connection, checkfirst=True)
+    recent_history_index.create(connection, checkfirst=True)
+    _upgrade_tasks(connection)
     if "transport" not in invocation_columns:
         connection.exec_driver_sql(
             "ALTER TABLE invocations ADD COLUMN transport VARCHAR(16)"
@@ -195,6 +207,72 @@ def _create_and_upgrade_schema(connection: Connection) -> None:
             f"ADD COLUMN emitted_at {timestamp_type} "
             "NOT NULL DEFAULT CURRENT_TIMESTAMP"
         )
+
+
+TASK_SCHEMA_VERSION = 2
+
+
+def _upgrade_tasks(connection: Connection) -> None:
+    pg = connection.dialect.name == "postgresql"
+    run = connection.exec_driver_sql
+    timestamp = "TIMESTAMP WITH TIME ZONE" if pg else "DATETIME"
+    for table, name, kind in (
+        ("task_requests", "reconciled_at", timestamp),
+        ("task_requests", "check_after", timestamp),
+        ("task_requests", "dispatch_id", "UUID" if pg else "CHAR(32)"),
+        ("task_payloads", "size_bytes", "INTEGER"),
+        ("task_objects", "retry_at", timestamp),
+    ):
+        if name not in {c["name"] for c in inspect(connection).get_columns(table)}:
+            run(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+    version = run("SELECT version FROM task_schema WHERE id=1").scalar()
+    if version not in (None, TASK_SCHEMA_VERSION):
+        raise RuntimeError("Unsupported task database schema")
+    if version is None:
+        columns = {c["name"] for c in inspect(connection).get_columns("task_requests")}
+        if "queue_until" in columns:
+            # Offline upgrade of the experimental queue. Preserve its scheduling
+            # data and all payloads. Never hand a historic input to a new worker.
+            if inspect(connection).has_table("task_queue"):
+                if run("SELECT schema_version FROM task_queue WHERE id=1").scalar() not in (None, 1):
+                    raise RuntimeError("Unsupported legacy task database schema")
+                run("UPDATE task_queue SET schema_version=2 WHERE id=1")
+            run("""CREATE TABLE legacy_task_schedule AS
+                   SELECT task_id,queue_until,next_run_at,lease_until,lease_epoch,lease_owner
+                   FROM task_requests""")
+            run("""UPDATE task_requests SET check_after=CURRENT_TIMESTAMP
+                   WHERE task_id IN (SELECT id FROM invocations
+                                      WHERE async_task AND finished_at IS NULL)""")
+            for name in ("next_run_at", "lease_until"):
+                run(f"DROP INDEX IF EXISTS ix_task_requests_{name}")
+            for name in ("queue_until", "next_run_at", "lease_until", "lease_epoch", "lease_owner"):
+                run(f"ALTER TABLE task_requests DROP COLUMN {name}")
+        run(f"INSERT INTO task_schema (id,version) VALUES (1,{TASK_SCHEMA_VERSION}) ON CONFLICT (id) DO NOTHING")
+    for index in TaskRequest.__table__.indexes:
+        index.create(connection, checkfirst=True)
+    # A legacy gateway prunes *all* terminal invocations by row count. Protect
+    # the row (and its cascading execution/logs) until a new gateway explicitly
+    # tombstones the registration or removes it at the end of retention.
+    if pg:
+        run("""CREATE OR REPLACE FUNCTION pyscripts_guard_task_history()
+               RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN
+                 IF EXISTS (SELECT 1 FROM task_requests
+                            WHERE task_id = OLD.id AND NOT deleted) THEN
+                   RETURN NULL;
+                 END IF;
+                 RETURN OLD;
+               END; $$""")
+        run("DROP TRIGGER IF EXISTS protect_task_history ON invocations")
+        run("""CREATE TRIGGER protect_task_history BEFORE DELETE ON invocations
+               FOR EACH ROW WHEN (OLD.async_task)
+               EXECUTE FUNCTION pyscripts_guard_task_history()""")
+    else:
+        run("""CREATE TRIGGER IF NOT EXISTS protect_task_history
+               BEFORE DELETE ON invocations FOR EACH ROW
+               WHEN OLD.async_task AND EXISTS (SELECT 1 FROM task_requests
+                                               WHERE task_id = OLD.id AND NOT deleted)
+               BEGIN SELECT RAISE(IGNORE); END""")
 
 
 @asynccontextmanager

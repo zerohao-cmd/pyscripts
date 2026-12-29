@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     Enum,
     ForeignKey,
@@ -393,11 +394,22 @@ inflight_index = Index(
 )
 
 
+recent_history_index = Index("ix_invocations_recent", "created_at", "started_at", "id")
+
+sync_history_index = Index(
+    "ix_invocations_sync_history", "service_id", "endpoint_id", "started_at", "id",
+    postgresql_where=text("async_task IS FALSE AND finished_at IS NOT NULL"),
+    sqlite_where=text("async_task IS 0 AND finished_at IS NOT NULL"),
+)
+
+
 class Invocation(Base):
     __tablename__ = "invocations"
     __table_args__ = (
         Index("ix_invocations_service_created", "service_id", "created_at"),
         inflight_index,
+        sync_history_index,
+        recent_history_index,
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -410,6 +422,7 @@ class Invocation(Base):
         ForeignKey("revisions.id", ondelete="RESTRICT")
     )
     endpoint_id: Mapped[str] = mapped_column(String(128))
+    async_task: Mapped[bool] = mapped_column(default=False, server_default="false")
     transport: Mapped[str | None] = mapped_column(String(16), nullable=True)
     status: Mapped[InvocationStatus] = mapped_column(
         Enum(InvocationStatus, native_enum=False), default=InvocationStatus.ACCEPTED
@@ -512,7 +525,6 @@ class InvocationLog(Base):
         UniqueConstraint(
             "invocation_id", "sequence", name="uq_invocation_log_sequence"
         ),
-        Index("ix_invocation_logs_invocation_sequence", "invocation_id", "sequence"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -544,3 +556,75 @@ class OutboxEvent(Base):
         DateTime(timezone=True), server_default=func.now()
     )
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TaskSchema(Base):
+    __tablename__ = "task_schema"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    version: Mapped[int]
+
+
+class TaskRequest(Base):
+    """Durable registration. task_id is also the Invocation primary key.
+
+    The registration outlives explicit service deletion as a deduplication
+    tombstone. Only Invocation owns the execution state.
+    """
+
+    __tablename__ = "task_requests"
+    task_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    owner_token_id: Mapped[uuid.UUID]
+    request_digest: Mapped[str] = mapped_column(String(64))
+    service_name: Mapped[str | None]
+    revision: Mapped[str | None]
+    contract_id: Mapped[uuid.UUID | None]
+    submit_method: Mapped[str | None]
+    result_method: Mapped[str | None]
+    error_code: Mapped[str | None]
+    formats: Mapped[list[str]] = mapped_column(JSON_VALUE, default=list)
+    format_errors: Mapped[dict[str, str]] = mapped_column(JSON_VALUE, default=dict)
+    deleted: Mapped[bool] = mapped_column(default=False)
+    needs_reconciliation: Mapped[bool] = mapped_column(default=False, index=True)
+    # A single write fence and an absolute safety deadline. No other gateway
+    # can take over a dispatch or reconstruct its input.
+    dispatch_id: Mapped[uuid.UUID | None]
+    check_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    result_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cleanup_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reconciled_by: Mapped[str | None]
+    dedup_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class TaskPayload(Base):
+    __tablename__ = "task_payloads"
+    __table_args__ = (
+        CheckConstraint("(data IS NULL) <> (object_key IS NULL)", name="ck_task_payload_location"),
+    )
+    task_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("task_requests.task_id", ondelete="CASCADE"), primary_key=True
+    )
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    digest: Mapped[str] = mapped_column(String(64))
+    data: Mapped[bytes | None] = mapped_column(LargeBinary)
+    object_key: Mapped[str | None] = mapped_column(unique=True)
+    size_bytes: Mapped[int | None]
+
+
+class TaskObject(Base):
+    """Journal uploads before I/O so interrupted writes can be collected."""
+    __tablename__ = "task_objects"
+    key: Mapped[str] = mapped_column(primary_key=True)
+    collect_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class TaskContract(Base):
+    __tablename__ = "task_contracts"
+    contract_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("api_contracts.id", ondelete="CASCADE"), primary_key=True
+    )
+    version: Mapped[int] = mapped_column(primary_key=True)
+    bundle: Mapped[bytes] = mapped_column(LargeBinary, deferred=True)
+    digest: Mapped[str] = mapped_column(String(64))
+    methods: Mapped[dict] = mapped_column(JSON_VALUE)

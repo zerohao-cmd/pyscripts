@@ -235,9 +235,11 @@ def test_io_promotes_warm_actor_at_target_concurrency() -> None:
 
 def test_actor_name_uses_current_wire_protocol() -> None:
     assert ProfilePoolScheduler._actor_name("test@v2", 3).startswith(
-        "pyscripts-runtime-v14-"
+        "pyscripts-runtime-v16-"
     )
     previous = ProfilePoolScheduler._legacy_actor_names("test@v2", 3)
+    assert any(name.startswith("pyscripts-runtime-v15-") for name in previous)
+    assert any(name.startswith("pyscripts-runtime-v14-") for name in previous)
     assert any(name.startswith("pyscripts-runtime-v13-") for name in previous)
     assert any(name.startswith("pyscripts-runtime-v12-") for name in previous)
 

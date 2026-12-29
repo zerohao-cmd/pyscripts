@@ -14,7 +14,7 @@ dependencies = [
     "httpx>=0.28.0,<1",
     "pyjwt[crypto]>=2.12,<3",
     "packaging>=25.0",
-    "protobuf>=6.31.0",
+    "protobuf>=7.35.1",
     "pyscripts-hook",
     "pydantic-settings>=2.10.0",
     "ray==2.58.0",

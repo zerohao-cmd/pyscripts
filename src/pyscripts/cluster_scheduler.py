@@ -7,7 +7,7 @@ import logging
 import secrets
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -21,7 +21,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from pyscripts import ray_client
 from pyscripts.db import session_scope
 from pyscripts.models import InvocationExecution
-from pyscripts.runtime.directory import ProfilePoolScheduler
+from pyscripts.runtime.directory import CancellationUnconfirmed, ProfilePoolScheduler
+from pyscripts.runtime.output import trace_metadata
 from pyscripts.runtime.profiles import RuntimeProfileValidationError
 from pyscripts.runtime.router import Registry, RouterActor, VersionKey
 from pyscripts.runtime.target import ResolvedEndpoint
@@ -267,26 +268,68 @@ class ClusterScheduler(ProfilePoolScheduler):
                 await session.execute(
                     update(InvocationExecution)
                     .where(InvocationExecution.invocation_id == request_id)
-                    .values(service_calls=trace)
+                    .values(service_calls=trace_metadata(trace))
                 )
         except SQLAlchemyError:
             # Do not mask cancellation or log SQL parameters.
             logger.error("Could not save service call trace for %s", request_id)
 
-    async def _execute(self, target, request_id, payload, grpc):
+    @asynccontextmanager
+    async def task_admission(self, target, request_id, payload):
+        prepared = self._prepare(target)
+        key = _wire_id(request_id)
+        router = await self._connect()
+        with self._rpc(router):
+            async with asyncio.timeout(self.settings.actor_queue_timeout_seconds + 5):
+                ticket = await router.admit.remote(self._owner, prepared, key)
+                # An embedded router is created lazily with the last published
+                # registry. A successful admission confirms its initial startup.
+                if self.settings.ray_address in ("auto", "local") and router is self._router:
+                    self._ready_until = time.monotonic() + max(0, self._registry.expires_at - time.time())
+        consumed = False
+
+        async def execute(accepted):
+            nonlocal consumed
+            consumed = True
+            return await self._execute(
+                prepared, key, payload, isinstance(payload, bytes), reservation=(router, ticket, accepted)
+            )
+
+        try:
+            yield execute
+        finally:
+            if not consumed:
+                try:
+                    async with asyncio.timeout(3):
+                        await router.release.remote(self._owner, ticket)
+                except (RayError, TimeoutError, RuntimeError, ValueError):
+                    logger.warning("Task reservation will expire for %s", key)
+
+    async def _execute(self, target, request_id, payload, grpc, reservation=None):
         deadline = time.time() + target.timeout_seconds(
             self.settings.invocation_timeout_seconds
         )
-        target = self._prepare(target)
-        request_id = _wire_id(request_id)
-        router = await self._connect()
+        if reservation:
+            router, ticket, accepted = reservation
+        else:
+            target = self._prepare(target)
+            request_id = _wire_id(request_id)
+            router = await self._connect()
+        ref = None
         try:
             with self._rpc(router):
-                ref = router.execute.remote(
-                    self._owner, target, request_id, payload, grpc, deadline
-                )
+                if reservation:
+                    async with asyncio.timeout(10):
+                        await router.execute_reserved.remote(self._owner, ticket, payload, grpc, deadline)
+                    accepted()
+                    ref = router.wait_result.remote(self._owner, ticket)
+                else:
+                    ref = router.execute.remote(
+                        self._owner, target, request_id, payload, grpc, deadline
+                    )
                 result, trace = await ref
         except asyncio.CancelledError:
+            confirmed = False
             with CancelScope(shield=True):
                 try:
                     async with asyncio.timeout(5):
@@ -296,11 +339,14 @@ class ClusterScheduler(ProfilePoolScheduler):
                             )
                         with self._rpc(router):
                             trace = await router.cancel.remote(self._owner, request_id)
-                            if trace is None:
+                            confirmed = trace is not None
+                            if trace is None and ref is not None:
                                 ray.cancel(ref, recursive=False)
                         await self._save_cancelled_trace(request_id, trace)
                 except (RayError, TimeoutError, RuntimeError, ValueError):
                     logger.warning("Could not confirm cancellation of %s", request_id)
+            if target.async_task and not confirmed:
+                raise CancellationUnconfirmed("Ray cancellation unconfirmed") from None
             raise
         return replace(result, service_calls=trace) if trace else result
 

@@ -328,6 +328,10 @@ def test_control_plane_vertical_slice(tmp_path: Path) -> None:
             headers={"Authorization": "Bearer pst_invalid"},
         )
         assert invalid_token.status_code == 401
+        assert client.patch(
+            f"/admin/services/{service['id']}/endpoints/run/invocation-policy",
+            json={"retention_count": 100},
+        ).is_success
         invoked = client.post(
             "/v1/services/math-service/run",
             json={"value": 42},
@@ -343,13 +347,11 @@ def test_control_plane_vertical_slice(tmp_path: Path) -> None:
         request_id = invoked.json()["request_id"]
         records = client.get("/admin/invocations").json()
         assert records[0]["transport"] == "REST"
-        assert records[0]["has_logs"] is True
-        assert records[0]["log_bytes"] == 18
+        assert records[0]["has_logs"] is False
+        assert records[0]["log_bytes"] == 0
         logs = client.get(f"/admin/invocations/{request_id}/logs")
         assert logs.status_code == 200
-        assert logs.json()[0]["stream"] == "STDOUT"
-        assert logs.json()[0]["content"] == "hello from script\n"
-        assert logs.json()[0]["emitted_at"].endswith("Z")
+        assert logs.json() == []
 
         policy = client.patch(
             f"/admin/services/{service['id']}/endpoints/run/invocation-policy",
@@ -366,6 +368,7 @@ def test_control_plane_vertical_slice(tmp_path: Path) -> None:
             headers=access_headers,
         )
         assert second.status_code == 200
+        client.portal.call(app.state.task_dispatcher.cleanup)
         retained = client.get(
             f"/admin/services/{service['id']}/invocations"
         ).json()
@@ -395,6 +398,7 @@ def test_control_plane_vertical_slice(tmp_path: Path) -> None:
         assert failed.json()["result"] is None
         assert failed.json()["logs"][0]["stream"] == "STDERR"
         assert failed.json()["logs"][0]["content"] == "failed step\n"
+        client.portal.call(app.state.task_dispatcher.cleanup)
         retained = client.get(
             f"/admin/services/{service['id']}/invocations"
         ).json()
@@ -828,6 +832,10 @@ async def echo(rows: list[Row], invalid_result: Bool) -> list[Row]:
         headers = {"Authorization": f"Bearer {token}"}
         app.state.profile_scheduler = LocalScheduler()
         path = "/v1/services/extended/echo"
+        assert client.patch(
+            f"/admin/services/{service['id']}/endpoints/echo/invocation-policy",
+            json={"retention_count": 100},
+        ).is_success
 
         for name, bad in (
             ("blob", "private-invalid-base64!"),

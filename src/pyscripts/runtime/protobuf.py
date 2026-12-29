@@ -13,7 +13,11 @@ from google.protobuf import (
 )
 from google.protobuf.message import DecodeError, Message
 
-from pyscripts.contracts.temporal import datetime_from_milliseconds, datetime_to_milliseconds
+from pyscripts.contracts.temporal import (
+    datetime_from_milliseconds,
+    datetime_to_milliseconds,
+)
+
 
 class ProtobufContractError(RuntimeError):
     pass
@@ -230,6 +234,10 @@ def load_grpc_codecs(
                 )
             descriptor_files[file_proto.name] = file_proto
 
+    return build_codecs(descriptor_files, endpoints)
+
+
+def build_codecs(descriptor_files, endpoints):
     pool = descriptor_pool.DescriptorPool()
     local_names = set(descriptor_files)
     external_dependencies = {

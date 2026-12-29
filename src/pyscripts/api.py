@@ -11,17 +11,18 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 
 from anyio import CancelScope
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import undefer
 
 from pyscripts import auth, config_api, monitoring, service_calls
 from pyscripts import service_config as configs
@@ -29,14 +30,14 @@ from pyscripts.api_tokens import bearer_token, hash_api_token, issue_api_token
 from pyscripts.cluster_scheduler import ClusterScheduler as ProfilePoolScheduler
 from pyscripts.cluster_scheduler import RouterUnavailable
 from pyscripts.config import Settings, get_settings
-from pyscripts.contracts import ProtoContractPublisher
+from pyscripts.contracts import ProtoContractPublisher, task_api
 from pyscripts.contracts.builder import ContractBuildError
 from pyscripts.contracts.validation import (
     ContractValidationError,
     decode_value,
-    encode_value,
 )
 from pyscripts.db import (
+    TASK_SCHEMA_VERSION,
     create_engine,
     create_schema,
     create_session_factory,
@@ -65,6 +66,9 @@ from pyscripts.models import (
     RuntimeProfileStatus,
     ServiceConfigVersion,
     ServiceStatus,
+    TaskContract,
+    TaskRequest,
+    TaskSchema,
 )
 from pyscripts.repository import (
     InvalidTransitionError,
@@ -73,7 +77,8 @@ from pyscripts.repository import (
     RuntimeProfileRecord,
 )
 from pyscripts.runtime.directory import PoolOverloadedError
-from pyscripts.runtime.output import ExecutionOutcome
+from pyscripts.runtime.loader import rest_result
+from pyscripts.runtime.output import ExecutionOutcome, sanitize
 from pyscripts.runtime.profiles import (
     RayRuntimeEnvironmentValidator,
     RuntimeEnvironmentValidator,
@@ -99,11 +104,11 @@ from pyscripts.schemas import (
     CreateServiceRequest,
     EndpointInvocationPolicyResponse,
     EndpointSpec,
-    ExecutionLogResponse,
     GrpcContractSpec,
     InvocationListItemResponse,
     InvocationLogResponse,
     InvocationResponse,
+    LegacyInvocationResponse,
     PublicEndpointResponse,
     PublicServiceResponse,
     ResolvedRevisionRequest,
@@ -124,6 +129,9 @@ from pyscripts.storage import (
     ArtifactStoreError,
     create_artifact_store,
 )
+from pyscripts.tasks import rest as task_routes
+from pyscripts.tasks.dispatcher import TaskDispatcher
+from pyscripts.tasks.service import TaskService
 
 
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
@@ -152,6 +160,8 @@ def create_app(
         app.state.engine = engine
         app.state.session_factory = create_session_factory(engine)
         async with session_scope(app.state.session_factory) as session:
+            if await session.scalar(select(TaskSchema.version)) != TASK_SCHEMA_VERSION:
+                raise RuntimeError("Unsupported task schema, run pyscripts-db --init")
             await app.state.admin_auth.initialize(session)
             repository = PlatformRepository(session)
             stopped_services = (
@@ -198,6 +208,8 @@ def create_app(
         # Seed the registry before enabling periodic Ray connection attempts.
         # A cluster outage must not prevent the liveness endpoint from starting.
         profile_scheduler.start()
+        app.state.tasks = TaskService(app.state.session_factory, app_settings, app.state.artifact_store)
+        app.state.task_dispatcher = TaskDispatcher(app.state.tasks, lambda: app.state.profile_scheduler)
         app.state.grpc_gateway = None
         app.state.grpc_route_refresh_task = None
 
@@ -211,6 +223,7 @@ def create_app(
                 app_settings,
                 app.state.grpc_routes,
                 dispatcher,
+                tasks=app.state.tasks,
             )
             await app.state.grpc_gateway.start()
         # Ray service discovery also needs renewal when native gRPC is disabled.
@@ -222,17 +235,21 @@ def create_app(
             )
         )
 
+        app.state.task_dispatcher.start()
         retirement_reconciler = asyncio.create_task(reconcile_retirements_forever())
         app.state.background_tasks.add(retirement_reconciler)
         retirement_reconciler.add_done_callback(app.state.background_tasks.discard)
         try:
             yield
         finally:
+            app.state.task_dispatcher.stop_accepting()
             background_tasks = list(app.state.background_tasks)
             for task in background_tasks:
                 task.cancel()
             if background_tasks:
                 await asyncio.gather(*background_tasks, return_exceptions=True)
+            # Keep route heartbeats alive while the remaining tasks can still call other services.
+            await app.state.task_dispatcher.close()
             refresh_task = app.state.grpc_route_refresh_task
             if refresh_task is not None:
                 refresh_task.cancel()
@@ -244,6 +261,7 @@ def create_app(
             await engine.dispose()
 
     app = FastAPI(title="pyscripts", version="0.1.0", lifespan=lifespan)
+    app.include_router(task_routes.router)
     config_api.install(app)
     app.include_router(service_calls.router)
     app.include_router(monitoring.router)
@@ -261,6 +279,8 @@ def create_app(
                 await session.execute(text("SELECT 1"))
         except (SQLAlchemyError, OSError, TimeoutError) as exc:
             raise HTTPException(503, "Database unavailable") from exc
+        if not app.state.task_dispatcher.healthy():
+            raise HTTPException(503, "Task dispatcher unavailable")
         if not app.state.profile_scheduler.ready():
             raise HTTPException(503, "Ray router unavailable")
         return {"status": "ready"}
@@ -520,6 +540,7 @@ def create_app(
                 record.version.status != RuntimeProfileStatus.RETIRING
                 or record.label.active_version_id == version_id
                 or record.reference_count
+                or (environment_digest and await repository.active_runtime_execution_count(environment_digest))
             ):
                 return
         timeout = app_settings.runtime_profile_retirement_timeout_seconds
@@ -762,12 +783,16 @@ def create_app(
             if active_revision is not None
             else []
         )
-        retention_counts = await repository.endpoint_invocation_retention_counts(
-            service.id,
-            [item["id"] for item in endpoints],
-        )
+        policies = await repository.endpoint_policies(service.id)
         for endpoint in endpoints:
-            endpoint["log_retention_count"] = retention_counts[endpoint["id"]]
+            policy = policies.get(endpoint["id"])
+            # Flat legacy manifests permit Python parameters called log_mode
+            # and log_retention_count. '$' cannot occur in a Python identifier.
+            settings = {
+                "retention_count": policy.retention_count if policy else 100,
+            }
+            endpoint["$invocation_policy"] = settings
+            endpoint.setdefault("log_retention_count", settings["retention_count"])
         active = await configs.active_config(session, service)
         active_revision_response = (
             revision_detail_response(active_revision, active, dependencies)
@@ -936,6 +961,10 @@ def create_app(
         invocation = record.invocation
         return InvocationListItemResponse(
             id=invocation.id,
+            async_task=invocation.async_task,
+            needs_reconciliation=bool(record.needs_reconciliation),
+            reconciled_by=record.reconciled_by,
+            reconciled_at=record.reconciled_at,
             config_version_id=record.execution.config_version_id
             if record.execution
             else None,
@@ -973,11 +1002,20 @@ def create_app(
     )
     async def list_invocations(
         session: SessionDependency,
+        service_id: uuid.UUID | None = None,
         limit: int = 100,
+        offset: int = Query(0, ge=0),
+        task_id: uuid.UUID | None = None,
+        status: InvocationStatus | None = None,
+        needs_reconciliation: bool | None = None,
     ) -> list[InvocationListItemResponse]:
-        records = await PlatformRepository(session).list_invocations(
-            limit=max(1, min(limit, 500))
-        )
+        try:
+            records = await PlatformRepository(session).list_invocations(
+                service_id=service_id, limit=max(1, min(limit, 500)), offset=offset,
+                task_id=task_id, status=status, needs_reconciliation=needs_reconciliation,
+            )
+        except NotFoundError as error:
+            raise HTTPException(404, detail=str(error)) from error
         return [invocation_response(record) for record in records]
 
     @app.get(
@@ -988,15 +1026,35 @@ def create_app(
         service_id: uuid.UUID,
         session: SessionDependency,
         limit: int = 100,
+        offset: int = Query(0, ge=0),
+        task_id: uuid.UUID | None = None,
+        status: InvocationStatus | None = None,
+        needs_reconciliation: bool | None = None,
     ) -> list[InvocationListItemResponse]:
         try:
             records = await PlatformRepository(session).list_invocations(
                 service_id,
-                max(1, min(limit, 500)),
+                max(1, min(limit, 500)), offset=offset, task_id=task_id,
+                status=status, needs_reconciliation=needs_reconciliation,
             )
         except NotFoundError as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
         return [invocation_response(record) for record in records]
+
+    @app.post("/admin/tasks/{task_id}/reconcile", status_code=204)
+    async def reconcile_task(task_id: uuid.UUID, request: Request, session: SessionDependency):
+        """Release the retirement guard after an operator confirms Ray work has ended."""
+        async with session.begin():
+            task = await session.get(TaskRequest, task_id, with_for_update=True)
+            if not task or task.deleted:
+                raise HTTPException(404, "task not found")
+            if task.error_code != "OUTCOME_UNKNOWN":
+                raise HTTPException(409, "task does not need reconciliation")
+            if task.needs_reconciliation:
+                task.needs_reconciliation = False
+                task.reconciled_by = request.state.admin.username
+                task.reconciled_at = datetime.now(UTC)
+        return Response(status_code=204)
 
     @app.get(
         "/admin/invocations/{invocation_id}/logs",
@@ -1140,7 +1198,19 @@ def create_app(
             service_name,
             source_body,
         )
+        task_bundle = None
         if published is not None:
+            if prepared is not None:
+                async with session.begin():
+                    cached = (
+                        previous_contract and previous_contract.schema_digest == published.schema_digest
+                        and await session.get(TaskContract, (previous_contract.id, 1))
+                    )
+                if not cached:
+                    task_bundle = await asyncio.to_thread(
+                        task_api.build_task_bundle, published.proto_bundle_uri,
+                        published.proto_bundle_digest, app.state.contract_publisher,
+                    )
             descriptor_uri = await asyncio.to_thread(
                 app.state.artifact_store.publish_blob,
                 published.descriptor_uri,
@@ -1186,6 +1256,10 @@ def create_app(
             if published is not None:
                 contract = await repository.register_contract(service_id, published)
                 contract_id = contract.id
+                if task_bundle and not await session.get(TaskContract, (contract_id, 1)):
+                    data, digest, routes = task_bundle
+                    session.add(TaskContract(contract_id=contract_id, version=1, bundle=data,
+                                             digest=digest, methods=routes))
             revision = await repository.create_revision(
                 service_id,
                 stored_body,
@@ -1688,6 +1762,7 @@ def create_app(
             source_digest=contract.source_digest,
             proto_bundle_digest=contract.proto_bundle_digest,
             methods=contract.methods,
+            task_proto_bundle_url=str(request.url_for("download_task_proto", contract_id=contract.id)),
             proto_bundle_url=str(
                 request.url_for("download_contract_proto", contract_id=contract.id)
             ),
@@ -1730,6 +1805,9 @@ def create_app(
             )
             grpc_service = endpoint.grpc.service if endpoint.grpc else None
             grpc_method = endpoint.grpc.method if endpoint.grpc else None
+            submit, result = (
+                task_api.methods(grpc_service, grpc_method) if grpc_service else (None, None)
+            )
             public_service.endpoints.append(
                 PublicEndpointResponse(
                     id=endpoint.id,
@@ -1742,6 +1820,9 @@ def create_app(
                     parameters=endpoint.parameters,
                     response_schema=endpoint.response_schema,
                     rest_path=rest_path,
+                    rest_task_path="/v1/tasks/{task_id}" if rest_path else None,
+                    grpc_submit_method=submit,
+                    grpc_result_method=result,
                     grpc_service=grpc_service,
                     grpc_method=grpc_method,
                 )
@@ -1766,6 +1847,9 @@ def create_app(
                         )
                     )
                 else:
+                    public_service.task_proto_bundle_url = str(
+                        request.url_for("download_task_proto", contract_id=bundle.contract.id)
+                    )
                     public_service.grpc_contract_url = str(
                         request.url_for(
                             "download_contract_proto",
@@ -1836,9 +1920,48 @@ def create_app(
             filename="proto.zip",
         )
 
+    @app.get("/v1/pyscripts_tasks/v1/tasks.proto")
+    async def task_status_proto():
+        return FileResponse(task_api.SOURCE, media_type="text/plain", filename="tasks.proto")
+
+    @app.get("/v1/contracts/{contract_id}/task-proto.zip")
+    async def download_task_proto(contract_id: uuid.UUID, session: SessionDependency):
+        key = (contract_id, 1)
+        cached = await session.get(TaskContract, key, options=[undefer(TaskContract.bundle)])
+        if cached is None:
+            try:
+                bundle = await PlatformRepository(session).get_contract(contract_id)
+                await ensure_contract_artifacts(bundle, session)
+                uri = app.state.artifact_store.distribution_uri(bundle.contract.proto_bundle_uri)
+                digest = bundle.contract.proto_bundle_digest
+                await session.commit()
+                data, checksum, methods = await asyncio.to_thread(
+                    task_api.build_task_bundle, uri, digest, app.state.contract_publisher
+                )
+            except NotFoundError as exc:
+                raise HTTPException(404, "contract not found") from exc
+            except (ContractBuildError, ArtifactStoreError, OSError) as exc:
+                raise HTTPException(503, "task contract unavailable") from exc
+            cached = TaskContract(contract_id=contract_id, version=1, bundle=data,
+                                  digest=checksum, methods=methods)
+            session.add(cached)
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()
+                cached = await session.get(TaskContract, key, options=[undefer(TaskContract.bundle)])
+                if not cached:
+                    raise HTTPException(404, "contract not found") from None
+        return Response(cached.bundle, media_type="application/zip", headers={
+            "Content-Disposition": 'attachment; filename="task-proto.zip"',
+            "ETag": f'"{cached.digest}"',
+        })
+
     @app.post(
         "/v1/services/{service_name}/{endpoint_id}",
-        response_model=InvocationResponse,
+        response_model=(
+            InvocationResponse if app_settings.sync_rest_task_id else LegacyInvocationResponse
+        ),
     )
     async def invoke(
         request: Request,
@@ -1933,79 +2056,15 @@ def create_app(
             if isinstance(raw_result, ExecutionOutcome)
             else ExecutionOutcome(succeeded=True, value=raw_result)
         )
-        if outcome.succeeded:
-            try:
-                outcome = replace(
-                    outcome, value=encode_value(outcome.value, endpoint.response_schema)
-                )
-            except ContractValidationError as error:
-                outcome = replace(
-                    outcome, succeeded=False, value=None,
-                    error_type="ContractValidationError", error_message=str(error),
-                )
-        if not outcome.succeeded:
-            error_text = ": ".join(
-                part
-                for part in (outcome.error_type, outcome.error_message)
-                if part
-            )[:4000]
-            async with session_scope(factory) as session:
-                await PlatformRepository(session).finish_invocation(
-                    request_id,
-                    InvocationStatus.FAILED,
-                    error_text or "script execution failed",
-                    logs=outcome.logs,
-                    log_bytes=outcome.log_bytes,
-                    logs_truncated=outcome.logs_truncated,
-                    service_calls=outcome.service_calls,
-                )
-            return InvocationResponse(
-                request_id=request_id,
-                service=target.service_name,
-                revision=target.revision,
-                status="FAILED",
-                error=error_text or "script execution failed",
-                result=None,
-                logs=[
-                    ExecutionLogResponse(
-                        sequence=chunk.sequence,
-                        stream=chunk.stream,
-                        content=chunk.content,
-                        emitted_at=chunk.emitted_at,
-                    )
-                    for chunk in outcome.logs
-                ],
-                log_bytes=outcome.log_bytes,
-                logs_truncated=outcome.logs_truncated,
-            )
-
+        body = rest_result(sanitize(outcome, target.config_snapshot), endpoint, {
+            "request_id": str(request_id), "service": target.service_name, "revision": target.revision,
+        })
         async with session_scope(factory) as session:
             await PlatformRepository(session).finish_invocation(
-                request_id,
-                InvocationStatus.SUCCEEDED,
-                logs=outcome.logs,
-                log_bytes=outcome.log_bytes,
-                logs_truncated=outcome.logs_truncated,
+                request_id, InvocationStatus(body["status"]), body["error"],
                 service_calls=outcome.service_calls,
             )
-        return InvocationResponse(
-            request_id=request_id,
-            service=target.service_name,
-            revision=target.revision,
-            status="SUCCEEDED",
-            result=outcome.value,
-            logs=[
-                ExecutionLogResponse(
-                    sequence=chunk.sequence,
-                    stream=chunk.stream,
-                    content=chunk.content,
-                    emitted_at=chunk.emitted_at,
-                )
-                for chunk in outcome.logs
-            ],
-            log_bytes=outcome.log_bytes,
-            logs_truncated=outcome.logs_truncated,
-        )
+        return InvocationResponse(**body)
 
     ui_dist = app_settings.ui_dist_path.resolve()
     if app_settings.serve_ui and ui_dist.is_dir():

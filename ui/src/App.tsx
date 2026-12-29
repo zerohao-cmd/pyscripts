@@ -14,6 +14,7 @@ import { ServiceCallsPanel, ServiceCallTrace } from "./ServiceCallsPanel";
 import { ServiceConfigPanel } from "./ServiceConfigPanel";
 import { needsConfig } from "./serviceConfig";
 import { ApiError, api } from "./api";
+import { endpointParameters, endpointTimeout, invocationPolicy } from "./invocationPolicy";
 import { InvocationId } from "./InvocationId";
 import { ActorPools, RuntimeOverviewBar, ServiceMonitor } from "./RuntimeMonitor";
 import { Icon, type IconName } from "./icons";
@@ -88,29 +89,6 @@ function logContent(value: string): string {
   return value.replace(/\r?\n$/, "");
 }
 
-const endpointMetadataFields = new Set([
-  "id",
-  "task_type",
-  "entrypoint",
-  "io_type",
-  "response_schema",
-  "grpc",
-  "num_cpus",
-  "num_gpus",
-  "log_retention_count",
-  "$time_out",
-]);
-
-function endpointParameters(endpoint: Revision["endpoints"][number]): string[] {
-  return Object.keys(endpoint).filter((key) =>
-    !endpointMetadataFields.has(key) && (key !== "time_out" || typeof endpoint[key] === "object")
-  );
-}
-
-function endpointTimeout(endpoint: Revision["endpoints"][number]): number | undefined {
-  return typeof endpoint.time_out === "number" ? endpoint.time_out : endpoint.$time_out;
-}
-
 function grpcMethodName(service: string, method: string): string {
   const serviceName = service.split(".").filter(Boolean).at(-1) ?? service;
   return `${serviceName}/${method}`;
@@ -127,7 +105,7 @@ const StatusBadge: Component<{ value: string }> = (props) => {
   const tone = () => {
     if (["ACTIVE", "SUCCEEDED", "READY"].includes(props.value)) return "good";
     if (["FAILED", "TIMED_OUT"].includes(props.value)) return "bad";
-    if (["RUNNING", "BUILDING", "DRAINING", "VALIDATING", "RETIRING"].includes(props.value)) return "warn";
+    if (["ACCEPTED", "RUNNING", "BUILDING", "DRAINING", "VALIDATING", "RETIRING"].includes(props.value)) return "warn";
     return "neutral";
   };
   return <span class={`status status--${tone()}`}>{props.value}</span>;
@@ -292,7 +270,7 @@ const ServiceSettingsModal: Component<{
         setRetentionCounts(Object.fromEntries(
           detail.endpoints.map((endpoint) => [
             endpoint.id,
-            endpoint.log_retention_count ?? 100,
+            invocationPolicy(endpoint).retention_count,
           ]),
         ));
       })
@@ -341,7 +319,9 @@ const ServiceSettingsModal: Component<{
           tracking() === "poll" ? Number(interval()) : null,
       };
       await api.updateService(props.service.id, body);
-      await Promise.all(serviceEndpoints().map((endpoint) =>
+      await Promise.all(serviceEndpoints().filter((e) =>
+        invocationPolicy(e).retention_count !== retentionCounts()[e.id]
+      ).map((endpoint) =>
         api.updateEndpointInvocationPolicy(
           props.service.id,
           endpoint.id,
@@ -392,11 +372,12 @@ const ServiceSettingsModal: Component<{
         </div>
         <Show when={serviceEndpoints().length > 0}>
           <div class="webhook-config">
-            <strong>Endpoint 调用日志保留</strong>
-            <span>分别设置每个接口最多保留的近期已完成调用数量；正在运行的调用不会被清理。</span>
-            <For each={serviceEndpoints()}>{(endpoint) =>
+            <strong>调用记录</strong>
+            <span>管理端保留调用元数据和错误摘要。日志随结果返回。异步任务默认保留结果 24 小时，状态 7 天。</span>
+            <For each={serviceEndpoints().filter(e => e.io_type?.some(t => t === "grpc" || t === "rest") ?? true)}>{(endpoint) =>
+              <div class="field-grid">
               <label class="field">
-                <span><code>{endpoint.id}</code></span>
+                <span><code>{endpoint.id}</code> · 同步记录保留数</span>
                 <input
                   type="number"
                   min="1"
@@ -407,8 +388,9 @@ const ServiceSettingsModal: Component<{
                     [endpoint.id]: Number(event.currentTarget.value),
                   }))}
                 />
-                <small>最多保留的调用记录数（1–10000）</small>
+                <small>每个接口保留 1–10000 条已完成记录</small>
               </label>
+              </div>
             }</For>
           </div>
         </Show>
@@ -727,15 +709,15 @@ const InvocationTable: Component<{
   >
     <div class="table-scroll">
       <table class="data-table">
-        <thead><tr><th>状态</th><th>服务 / Endpoint</th><th>调用 ID</th><th>Revision</th><th>耗时</th><th>时间</th></tr></thead>
+        <thead><tr><th>状态</th><th>服务 / Endpoint</th><th>任务 ID</th><th>Revision</th><th>耗时</th><th>时间</th></tr></thead>
         <tbody>
           <For each={props.compact ? props.invocations.slice(0, 7) : props.invocations}>
             {(item) => (
               <tr class="is-clickable" onClick={() => props.onSelect(item)}>
-                <td><StatusBadge value={item.status} /></td>
+                <td><StatusBadge value={item.status} /><Show when={item.needs_reconciliation}><span class="cell-sub">待核查</span></Show></td>
                 <td>
                   <strong>{item.service}</strong>
-                  <span class="cell-sub mono">{item.endpoint_id} · {item.transport === "GRPC" ? "gRPC" : (item.transport ?? "未知")} · {item.execution_kind ?? "LEGACY"}</span>
+                  <span class="cell-sub mono">{item.endpoint_id} · {item.async_task ? "异步" : "同步"} · {item.transport === "GRPC" ? "gRPC" : (item.transport ?? "未知")} · {item.execution_kind ?? "LEGACY"}</span>
                 </td>
                 <td><InvocationId id={item.id} /></td>
                 <td class="mono muted">{shortId(item.revision, 14)}</td>
@@ -750,30 +732,123 @@ const InvocationTable: Component<{
   </Show>
 );
 
+const InvocationHistory: Component<{
+  services: Service[];
+  pending: boolean;
+  refreshKey: number;
+  onSelect: (item: Invocation) => void;
+}> = props => {
+  const size = 50;
+  const [pending, setPending] = createSignal(props.pending);
+  const [service, setService] = createSignal("");
+  const [status, setStatus] = createSignal("");
+  const [draft, setDraft] = createSignal("");
+  const [taskId, setTaskId] = createSignal("");
+  const [page, setPage] = createSignal(0);
+  const [refresh, setRefresh] = createSignal(0);
+  const [rows, setRows] = createSignal<Invocation[]>([]);
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal("");
+  createEffect(() => {
+    refresh();
+    void props.refreshKey;
+    const params = new URLSearchParams({ limit: String(size + 1), offset: String(page() * size) });
+    if (pending()) params.set("needs_reconciliation", "true");
+    if (service()) params.set("service_id", service());
+    if (status()) params.set("status", status());
+    if (taskId()) params.set("task_id", taskId());
+    const controller = new AbortController();
+    onCleanup(() => controller.abort());
+    setBusy(true);
+    setError("");
+    api.searchInvocations(params, controller.signal)
+      .then(items => {
+        if (controller.signal.aborted) return;
+        if (!items.length && page() > 0) setPage(p => p - 1);
+        else setRows(items);
+      })
+      .catch(err => { if (!controller.signal.aborted) setError(errorMessage(err)); })
+      .finally(() => { if (!controller.signal.aborted) setBusy(false); });
+  });
+  const switchTab = (value: boolean) => {
+    setPending(value); setStatus(""); setTaskId(""); setDraft(""); setPage(0);
+  };
+  return <section class="panel activity-panel">
+    <header class="panel__header">
+      <div class="contract-actions">
+        <button class="text-button" aria-pressed={!pending()} onClick={() => switchTab(false)}>全部调用</button>
+        <button class="text-button" aria-pressed={pending()} onClick={() => switchTab(true)}>待核查任务</button>
+      </div>
+      <button class="button button--outline button--small" onClick={() => setRefresh(n => n + 1)}><Icon name="refresh" size={15} />刷新</button>
+    </header>
+    <form class="history-filters" onSubmit={event => {
+      event.preventDefault(); setPage(0); setTaskId(draft().trim()); setRefresh(n => n + 1);
+    }}>
+      <label class="field"><span>服务</span><select value={service()} onChange={event => { setPage(0); setService(event.currentTarget.value); }}>
+        <option value="">全部服务</option>
+        <For each={props.services}>{s => <option value={s.id}>{s.name}</option>}</For>
+      </select></label>
+      <label class="field"><span>状态</span><select value={status()} onChange={event => { setPage(0); setStatus(event.currentTarget.value); }}>
+        <option value="">全部状态</option>
+        <option value="ACCEPTED">等待资源</option><option value="RUNNING">执行中</option>
+        <option value="SUCCEEDED">成功</option><option value="FAILED">失败</option>
+        <option value="TIMED_OUT">超时</option><option value="CANCELLED">已取消</option>
+      </select></label>
+      <label class="field"><span>任务 ID</span><input type="search" placeholder="输入完整 UUID" value={draft()}
+        onInput={event => setDraft(event.currentTarget.value)}
+        pattern="[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}" /></label>
+      <button class="button button--primary" type="submit">查询</button>
+    </form>
+    <Show when={!busy()} fallback={<p class="history-message">正在读取调用记录…</p>}>
+      <Show when={!error()} fallback={<p role="alert" class="history-message form-error">{error()}</p>}>
+        <Show when={rows().length} fallback={<p class="history-message">{pending() ? "当前筛选下没有待核查任务。" : "没有符合条件的调用记录。"}</p>}>
+          <InvocationTable invocations={rows().slice(0, size)} onSelect={props.onSelect} />
+        </Show>
+      </Show>
+    </Show>
+    <nav class="version-pagination" aria-label="调用记录分页">
+      <span>第 {page() + 1} 页</span>
+      <button class="text-button" disabled={busy() || page() === 0} onClick={() => setPage(n => n - 1)}>上一页</button>
+      <button class="text-button" disabled={busy() || rows().length <= size} onClick={() => setPage(n => n + 1)}>下一页</button>
+    </nav>
+  </section>;
+};
+
 const InvocationLogModal: Component<{
   invocation: Invocation;
   logs: InvocationLog[];
+  onReconcile: () => void;
   loading: boolean;
   error: string;
   onClose: () => void;
 }> = (props) => (
-  <Modal eyebrow={`${props.invocation.service} / ${props.invocation.endpoint_id}`} title="调用输出" onClose={props.onClose}>
+  <Modal eyebrow={`${props.invocation.service} / ${props.invocation.endpoint_id}`} title="调用详情" onClose={props.onClose}>
     <div class="invocation-log-detail">
       <div class="invocation-log-meta">
         <div><span>状态</span><StatusBadge value={props.invocation.status} /></div>
         <div><span>调用方式</span><strong class="mono">{props.invocation.transport === "GRPC" ? "gRPC" : (props.invocation.transport ?? "未知")}</strong></div>
         <div><span>代码与环境</span><code>{props.invocation.revision} · {props.invocation.runtime_profile}</code></div>
         <div><span>配置 {props.invocation.config_version && "V" + props.invocation.config_version}</span><code>{props.invocation.config_version_id ?? "未使用配置"}</code></div>
-        <div><span>调用 ID</span><InvocationId id={props.invocation.id} /></div>
+        <div><span>任务 ID</span><InvocationId id={props.invocation.id} /></div>
         <div><span>耗时</span><strong class="mono">{duration(props.invocation)}</strong></div>
-        <div><span>输出大小</span><strong class="mono">{props.invocation.log_bytes} B</strong></div>
+        <Show when={props.invocation.has_logs}><div><span>历史日志</span><strong class="mono">{props.invocation.log_bytes} B</strong></div></Show>
       </div>
+      <Show when={props.invocation.needs_reconciliation}>
+        <div class="banner banner--danger">
+          <strong>执行结果不明</strong>
+          <span>请核查 Ray 执行和下游业务记录。核查后可解除服务删除和环境回收保护。任务状态保持失败，平台不会重跑。</span>
+          <button class="button button--outline button--small" onClick={props.onReconcile}>确认已结束</button>
+        </div>
+      </Show>
+      <Show when={props.invocation.reconciled_at}>{at =>
+        <p>已由 {props.invocation.reconciled_by} 于 {formatDate(at())} 确认执行结束。</p>
+      }</Show>
       <ServiceCallTrace invocation={props.invocation.id} />
       <Show when={props.invocation.error}><div class="form-error">{props.invocation.error}</div></Show>
       <Show when={props.invocation.logs_truncated}><div class="banner banner--danger"><strong>日志已截断</strong><span>本次输出超过服务端单次调用上限，只保存了前 {props.invocation.log_bytes} 字节。</span></div></Show>
       <Show when={!props.loading} fallback={<div class="log-console log-console--empty">正在读取日志…</div>}>
         <Show when={!props.error} fallback={<div class="form-error">{props.error}</div>}>
-          <Show when={props.logs.length > 0} fallback={<div class="log-console log-console--empty">本次调用没有捕获到 Python 标准输出。</div>}>
+          <Show when={props.logs.length > 0} fallback={<div class="log-console log-console--empty">{props.invocation.async_task ? "日志与错误详情随结果交付。请在有效期内使用提交时的 API Token 获取结果。" : "日志与错误详情随同步响应返回，管理端不另存副本。"}</div>}>
             <pre class="log-console"><For each={props.logs}>{(log) => <span classList={{ "log-line": true, "log-line--stderr": log.stream === "STDERR" }} data-stream={log.stream}><time>{formatLogTime(log.emitted_at)}</time><span>{logContent(log.content)}</span></span>}</For></pre>
           </Show>
         </Show>
@@ -805,6 +880,8 @@ const AdminConsole: Component<{
     return true;
   };
   const [revisions, setRevisions] = createSignal<Revision[]>([]);
+  const [pendingOnly, setPendingOnly] = createSignal(false);
+  const [historyRefresh, setHistoryRefresh] = createSignal(0);
   const [invocations, setInvocations] = createSignal<Invocation[]>([]);
   const [serviceInvocations, setServiceInvocations] = createSignal<Invocation[]>([]);
   const [contract, setContract] = createSignal<Contract | null>(null);
@@ -946,13 +1023,30 @@ const AdminConsole: Component<{
     setSelectedInvocation(invocation);
     setInvocationLogs([]);
     setInvocationLogsError("");
+    if (!invocation.has_logs) {
+      setInvocationLogsLoading(false);
+      return;
+    }
     setInvocationLogsLoading(true);
     try {
-      setInvocationLogs(await api.invocationLogs(invocation.id));
+      const logs = await api.invocationLogs(invocation.id);
+      if (selectedInvocation()?.id === invocation.id) setInvocationLogs(logs);
+    } catch (error) {
+      if (selectedInvocation()?.id === invocation.id) setInvocationLogsError(errorMessage(error));
+    } finally {
+      if (selectedInvocation()?.id === invocation.id) setInvocationLogsLoading(false);
+    }
+  };
+
+  const reconcileTask = async (invocation: Invocation) => {
+    if (!window.confirm("已核实 Ray 任务结束并检查下游影响，可以解除回收保护吗？")) return;
+    try {
+      await api.reconcileTask(invocation.id);
+      setHistoryRefresh(n => n + 1);
+      if (selectedInvocation()?.id === invocation.id) setSelectedInvocation(null);
+      await Promise.all([refreshInvocations(), refreshServiceInvocations()]);
     } catch (error) {
       setInvocationLogsError(errorMessage(error));
-    } finally {
-      setInvocationLogsLoading(false);
     }
   };
 
@@ -1121,7 +1215,7 @@ const AdminConsole: Component<{
         <div class="brand"><span class="brand__mark">PS</span><div><strong>pyscripts</strong><span>runtime console</span></div></div>
         <nav class="side-nav" aria-label="主导航">
           <For each={navItems}>{(item) => (
-            <button classList={{ "side-nav__item": true, "is-active": view() === item.id }} onClick={() => { if (item.id !== view() && leaveConfig()) { setRuntimeOpen(false); setView(item.id); } }}>
+            <button classList={{ "side-nav__item": true, "is-active": view() === item.id }} onClick={() => { if (item.id !== view() && leaveConfig()) { setRuntimeOpen(false); setPendingOnly(false); setView(item.id); } }}>
               <Icon name={item.icon} /><span>{item.label}</span>
             </button>
           )}</For>
@@ -1164,7 +1258,7 @@ const AdminConsole: Component<{
               <article classList={{ metric: true, "metric--danger": failureCount() > 0 }}><span>失败 / 超时</span><strong>{failureCount()}</strong><small>最近 100 条调用</small></article>
             </section>
 
-            <RuntimeOverviewBar onSelect={id => {
+            <RuntimeOverviewBar onPending={() => { setPendingOnly(true); setView("activity"); }} onSelect={id => {
               const service = services().find(item => item.id === id);
               if (service) selectService(service, true);
               else void load(true);
@@ -1188,7 +1282,7 @@ const AdminConsole: Component<{
               </article>
 
               <article class="panel panel--activity">
-                <header class="panel__header"><div><span class="eyebrow">LIVE LOG</span><h2>最近调用</h2></div><div class="contract-actions"><button class="icon-button icon-button--small" classList={{ "is-spinning": invocationsRefreshing() }} onClick={() => void refreshInvocations()} aria-label="刷新调用记录" title="刷新调用记录"><Icon name="refresh" size={15} /></button><button class="text-button" onClick={() => setView("activity")}>完整记录 <Icon name="chevron" size={15} /></button></div></header>
+                <header class="panel__header"><div><span class="eyebrow">LIVE LOG</span><h2>最近调用</h2></div><div class="contract-actions"><button class="icon-button icon-button--small" classList={{ "is-spinning": invocationsRefreshing() }} onClick={() => void refreshInvocations()} aria-label="刷新调用记录" title="刷新调用记录"><Icon name="refresh" size={15} /></button><button class="text-button" onClick={() => { setPendingOnly(false); setView("activity"); }}>完整记录 <Icon name="chevron" size={15} /></button></div></header>
                 <InvocationTable invocations={invocations()} compact onSelect={(item) => void openInvocation(item)} />
               </article>
             </section>
@@ -1403,10 +1497,8 @@ const AdminConsole: Component<{
           </Show>
 
           <Show when={view() === "activity"}>
-            <section class="panel activity-panel">
-              <header class="panel__header panel__header--large"><div><span class="eyebrow">LATEST 100</span><h2>全局调用流水</h2><p>请求状态来自 PostgreSQL invocation 记录。</p></div><div class="contract-actions"><div class="legend"><span><i class="legend__dot legend__dot--good" />成功</span><span><i class="legend__dot legend__dot--warn" />执行中</span><span><i class="legend__dot legend__dot--bad" />失败</span></div><button class="button button--outline button--small" classList={{ "is-spinning": invocationsRefreshing() }} onClick={() => void refreshInvocations()}><Icon name="refresh" size={15} />刷新</button></div></header>
-              <InvocationTable invocations={invocations()} onSelect={(item) => void openInvocation(item)} />
-            </section>
+            <InvocationHistory services={services()} pending={pendingOnly()} refreshKey={historyRefresh()}
+              onSelect={item => void openInvocation(item)} />
           </Show>
 
           <Show when={view() === "tokens"}>
@@ -1447,7 +1539,7 @@ const AdminConsole: Component<{
           onCreateVersion={() => openRuntimeModal(selected.label, selected.profile)} />
       }</Show>
       <Show when={showRuntimeModal()}><RuntimeProfileModal label={runtimeModalLabel()} sourceProfile={runtimeModalSource()} workerPools={workerPools()} onClose={() => setShowRuntimeModal(false)} onCreated={(profile) => { setShowRuntimeModal(false); notify(profile.status === "FAILED" ? `${profile.profile_ref} 校验失败` : `${profile.profile_ref} 已通过校验`, profile.status === "FAILED" ? "danger" : "success"); void load(true); }} /></Show>
-      <Show when={selectedInvocation()} keyed>{(invocation) => <InvocationLogModal invocation={invocation} logs={invocationLogs()} loading={invocationLogsLoading()} error={invocationLogsError()} onClose={() => setSelectedInvocation(null)} />}</Show>
+      <Show when={selectedInvocation()} keyed>{(invocation) => <InvocationLogModal invocation={invocation} onReconcile={() => void reconcileTask(invocation)} logs={invocationLogs()} loading={invocationLogsLoading()} error={invocationLogsError()} onClose={() => setSelectedInvocation(null)} />}</Show>
       <Show when={toast()} keyed>{(item) => <div class={`toast toast--${item.tone}`}><Icon name={item.tone === "success" ? "check" : "x"} /><span>{item.message}</span></div>}</Show>
     </div>
   );

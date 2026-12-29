@@ -8,6 +8,7 @@ import hashlib
 import importlib
 import importlib.machinery
 import inspect
+import json
 import shutil
 import sys
 import tempfile
@@ -19,7 +20,8 @@ import zipfile
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,7 +29,13 @@ from google.protobuf import descriptor_pool
 from sc_hook import RemoteCallBackend, RemoteFunc, use_remote_call_backend
 from sc_hook._config import ConfigSnapshot, execution_config
 
-from pyscripts.runtime.output import ExecutionOutcome, capture_output
+from pyscripts.contracts.validation import ContractValidationError, encode_value
+from pyscripts.runtime.output import (
+    ExecutionOutcome,
+    capture_output,
+    error_summary,
+    sanitize,
+)
 from pyscripts.runtime.protobuf import (
     GrpcCodec,
     GrpcEndpointDefinition,
@@ -477,12 +485,18 @@ class VersionedRuntime:
                 else nullcontext()
             )
             with backend_scope, execution_config(config_snapshot, loaded.module_prefix):
-                return await invoke(
+                result = await invoke(
                     task_type,
                     runner,
                     dict(context),
                     keyword_arguments=dict(params),
                 )
+                if isinstance(result, ExecutionOutcome):
+                    result = sanitize(result, config_snapshot)
+                if context.get("_async_task") and isinstance(result, ExecutionOutcome):
+                    endpoint = next(item for item in endpoints if item.id == endpoint_id)
+                    return task_result(result, endpoint, context, loaded.grpc_codecs.get(endpoint_id))
+                return result
         finally:
             _artifact_import_scope.reset(scope_token)
             await self._release(loaded)
@@ -526,7 +540,14 @@ class VersionedRuntime:
         task_type, runner = runner_info
         scope_token = _artifact_import_scope.set(loaded.import_scope)
         try:
-            request = codec.parse_request(payload)
+            try:
+                request = codec.parse_request(payload)
+                if endpoint.grpc.generated:
+                    arguments = generated_request_arguments(request, endpoint.parameters)
+            except Exception:
+                if context.get("_async_task"):
+                    return ExecutionOutcome(False, error_type="INVALID_PAYLOAD")
+                raise
             invoke = self._invoke_runner_captured if capture else self._invoke_runner
             backend_scope = (
                 use_remote_call_backend(remote_call_backend)
@@ -539,9 +560,7 @@ class VersionedRuntime:
                         task_type,
                         runner,
                         dict(context),
-                        keyword_arguments=generated_request_arguments(
-                            request, endpoint.parameters
-                        ),
+                        keyword_arguments=arguments,
                     )
                 else:
                     result = await invoke(
@@ -551,26 +570,12 @@ class VersionedRuntime:
                         positional_arguments=(request,),
                     )
             if isinstance(result, ExecutionOutcome):
-                execution = (
-                    _generated_execution_metadata(context, result)
-                    if endpoint.grpc.generated
-                    else None
-                )
-                if not result.succeeded:
-                    if endpoint.grpc.generated and execution is not None:
-                        return result.with_value(
-                            codec.serialize_response({"execution": execution})
-                        )
-                    return result
-                value = result.value
-                if endpoint.grpc.generated:
-                    value = generated_response_value(
-                        value,
-                        endpoint.response_schema,
-                        wrapped=endpoint.grpc.response_wrapped,
-                        execution=execution,
-                    )
-                return result.with_value(codec.serialize_response(value))
+                result = sanitize(result, config_snapshot)
+                if context.get("_async_task"):
+                    return task_result(result, endpoint, context, codec)
+                if not endpoint.grpc.generated:
+                    return result.with_value(codec.serialize_response(result.value)) if result.succeeded else result
+                return result.with_value(grpc_result(result, endpoint, context, codec))
             if endpoint.grpc.generated:
                 result = generated_response_value(
                     result,
@@ -631,8 +636,12 @@ class VersionedRuntime:
         positional_arguments: tuple[Any, ...] = (),
         keyword_arguments: dict[str, Any] | None = None,
     ) -> ExecutionOutcome:
+        context.pop("_async_task", None)
+        if "request_id" in context:
+            context["task_id"] = context["request_id"]
+        limit = self.invocation_log_max_bytes
         with capture_output(
-            max_bytes=self.invocation_log_max_bytes,
+            max_bytes=limit,
             chunk_bytes=self.invocation_log_chunk_bytes,
             capture_stderr=self.capture_stderr,
         ) as output:
@@ -646,7 +655,7 @@ class VersionedRuntime:
                 )
             except asyncio.CancelledError:
                 raise
-            except BaseException as error:
+            except BaseException as error:  # noqa: BLE001 - isolate user hook errors
                 return ExecutionOutcome.failure(error, output)
             return ExecutionOutcome.success(value, output)
 
@@ -775,7 +784,7 @@ def _generated_execution_metadata(
             if outcome is not None and not outcome.succeeded
             else "PYSCRIPTS_EXECUTION_STATUS_SUCCEEDED"
         ),
-        "error": error,
+        "error": error_summary(error) or "",
         "logs": [
             {
                 "sequence": chunk.sequence,
@@ -788,3 +797,87 @@ def _generated_execution_metadata(
         "log_bytes": outcome.log_bytes if outcome is not None else 0,
         "logs_truncated": outcome.logs_truncated if outcome is not None else False,
     }
+
+
+@dataclass(frozen=True, slots=True)
+class TaskResult:
+    payloads: dict[str, bytes] = field(repr=False)
+    errors: dict[str, str]
+
+
+
+def grpc_result(outcome, endpoint, context, codec):
+    execution = _generated_execution_metadata(context, outcome)
+    if not outcome.succeeded and outcome.traceback:
+        # Preserve the published business descriptor. Detail is an additional
+        # stderr diagnostic with its own 16 KiB budget.
+        execution["logs"].append({
+            "sequence": len(outcome.logs), "stream": "PYSCRIPTS_LOG_STREAM_STDERR",
+            "content": outcome.traceback, "emitted_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        })
+        execution["log_bytes"] += len(outcome.traceback.encode())
+    response = generated_response_value(
+        outcome.value, endpoint.response_schema,
+        wrapped=endpoint.grpc.response_wrapped, execution=execution,
+    ) if outcome.succeeded else {"execution": execution}
+    return codec.serialize_response(response)
+
+
+def rest_result(outcome, endpoint, context):
+    result = None
+    if outcome.succeeded:
+        try:
+            result = encode_value(outcome.value, endpoint.response_schema)
+        except ContractValidationError as exc:
+            outcome = replace(outcome, succeeded=False, value=None,
+                              error_type="ContractValidationError", error_message=error_summary(str(exc)))
+    error = None if outcome.succeeded else (
+        error_summary(": ".join(filter(None, (outcome.error_type, outcome.error_message)))) or "script execution failed"
+    )
+    return {
+        "request_id": context["request_id"],
+        "service": context["service"],
+        "revision": context["revision"],
+        "status": "SUCCEEDED" if outcome.succeeded else "FAILED",
+        "result": result,
+        "error": error,
+        "error_detail": outcome.traceback,
+        "logs": [
+            {"sequence": c.sequence, "stream": c.stream, "content": c.content,
+             "emitted_at": c.emitted_at.isoformat().replace("+00:00", "Z")}
+            for c in outcome.logs
+        ],
+        "log_bytes": outcome.log_bytes,
+        "logs_truncated": outcome.logs_truncated,
+    }
+
+
+def task_result(outcome, endpoint, context, codec) -> ExecutionOutcome:
+    """Serialize once per declared channel while the pinned codec is loaded."""
+    payloads, errors = {}, {}
+    if "rest" in endpoint.io_type:
+        try:
+            body = rest_result(outcome, endpoint, context)
+            if outcome.succeeded and body["status"] == "FAILED":
+                errors["REST"] = "RESULT_ENCODING_FAILED"
+            else:
+                body["task_id"] = body["request_id"]
+                body["endpoint"] = endpoint.id
+                payloads["REST"] = json.dumps(body, allow_nan=False, ensure_ascii=False,
+                                              separators=(",", ":")).encode()
+        except Exception:  # noqa: BLE001 - isolate independent wire encoders
+            errors["REST"] = "RESULT_ENCODING_FAILED"
+    if "grpc" in endpoint.io_type:
+        try:
+            payloads["GRPC"] = grpc_result(outcome, endpoint, context, codec)
+        except Exception:  # noqa: BLE001 - isolate independent wire encoders
+            errors["GRPC"] = "RESULT_ENCODING_FAILED"
+    if not payloads and errors and outcome.succeeded:
+        # A contract violation may follow a successful side effect. Return
+        # diagnostics using the same wire type, without invoking the Hook again.
+        failed = replace(outcome, succeeded=False, value=None,
+                         error_type="RESULT_ENCODING_FAILED",
+                         error_message="Hook result does not match its response schema")
+        return task_result(failed, endpoint, context, codec)
+    # Log and traceback bytes are already included in each encoded result.
+    return replace(outcome, value=TaskResult(payloads, errors), logs=(), traceback=None)

@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import io
+import re
 import sys
 import threading
-import traceback as traceback_module
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any, Iterator, Literal, TextIO
+from pathlib import Path
+from typing import Any, Literal, TextIO
 
 LogStream = Literal["STDOUT", "STDERR"]
 
@@ -57,8 +59,8 @@ class ExecutionOutcome:
             log_bytes=log_bytes,
             logs_truncated=truncated,
             error_type=type(error).__name__,
-            error_message=str(error)[:4000],
-            traceback=traceback_module.format_exc(limit=50)[-16000:],
+            error_message=str(error)[:16384],
+            traceback=_error_detail(error),
         )
 
     def with_value(self, value: Any) -> ExecutionOutcome:
@@ -91,23 +93,24 @@ class CaptureBuffer:
         if not value:
             return 0
         original_length = len(value)
+        if not self.max_bytes:
+            return original_length
         if stream == "STDERR" and not self.capture_stderr:
             return original_length
         with self._lock:
             if self._closed:
                 return original_length
-            encoded = value.encode("utf-8", errors="replace")
             remaining = self.max_bytes - self._bytes
-            if remaining <= 0:
+            if remaining <= 0 or self._truncated or len(self._chunks) >= 1024:
                 self._truncated = True
                 return len(value)
-            if len(encoded) > remaining:
-                encoded = encoded[:remaining]
-                value = encoded.decode("utf-8", errors="ignore")
-                encoded = value.encode("utf-8")
+            # Never duplicate an unbounded print in memory to measure its size.
+            encoded = value[:remaining].encode("utf-8", errors="replace")
+            if len(encoded) > remaining or original_length > remaining:
                 self._truncated = True
+            value = encoded[:remaining].decode("utf-8", errors="ignore")
             self._append(stream, value, emitted_at)
-            self._bytes += len(encoded)
+            self._bytes += len(value.encode("utf-8"))
             return original_length
 
     def _append(self, stream: LogStream, value: str, emitted_at: datetime) -> None:
@@ -118,14 +121,6 @@ class CaptureBuffer:
         self._pending_content += value
         self._pending_at = emitted_at
 
-        while "\n" in self._pending_content:
-            line, remainder = self._pending_content.split("\n", 1)
-            self._pending_content = f"{line}\n"
-            self._flush_pending()
-            self._pending_stream = stream
-            self._pending_content = remainder
-            self._pending_at = emitted_at if remainder else None
-
         while len(self._pending_content.encode("utf-8")) >= self.chunk_bytes:
             part, remainder = _split_utf8(self._pending_content, self.chunk_bytes)
             self._pending_content = part
@@ -133,6 +128,8 @@ class CaptureBuffer:
             self._pending_stream = stream
             self._pending_content = remainder
             self._pending_at = emitted_at if remainder else None
+        if self._pending_content.endswith("\n") and len(self._chunks) < 128:
+            self._flush_pending()
 
     def _flush_pending(self) -> None:
         if not self._pending_content or self._pending_stream is None:
@@ -150,6 +147,10 @@ class CaptureBuffer:
         self._pending_stream = None
         self._pending_content = ""
         self._pending_at = None
+
+    def mark_truncated(self) -> None:
+        with self._lock:
+            self._truncated = True
 
     def close(self) -> None:
         with self._lock:
@@ -201,9 +202,7 @@ class ContextAwareStream(io.TextIOBase):
 
     def flush(self) -> None:
         capture = _active_capture.get()
-        if capture is None or (
-            self.stream == "STDERR" and not capture.capture_stderr
-        ):
+        if capture is None or (self.stream == "STDERR" and not capture.capture_stderr):
             self.original.flush()
 
     @property
@@ -249,7 +248,9 @@ def capture_output(
         _active_capture.reset(token)
 
 
-def replay_captured_output(chunks: tuple[CapturedLogChunk, ...]) -> None:
+def replay_captured_output(
+    chunks: tuple[CapturedLogChunk, ...], *, truncated: bool = False
+) -> None:
     """Merge child-task output into the active parent invocation capture."""
 
     capture = _active_capture.get()
@@ -257,3 +258,84 @@ def replay_captured_output(chunks: tuple[CapturedLogChunk, ...]) -> None:
         return
     for chunk in chunks:
         capture.write_at(chunk.stream, chunk.content, chunk.emitted_at)
+    if truncated:
+        capture.mark_truncated()
+
+
+# Diagnostics contain frame names, line numbers and exception text only.
+# Never include absolute worker paths, locals or source lines.
+def _error_detail(error):
+    tb = error.__traceback__
+    frames = []
+    while tb and len(frames) < 32:
+        code = tb.tb_frame.f_code
+        frames.append(f"{Path(code.co_filename).name}:{tb.tb_lineno} in {code.co_name}")
+        tb = tb.tb_next
+    return "\n".join([*frames, f"{type(error).__name__}: {str(error)[:16384]}"])
+
+
+_CREDENTIAL = re.compile(
+    r"(?i)\b(?:bearer\s+|(?:password|token|secret|api[_-]?key|authorization)\b['\"]?\s*[:=]\s*['\"]?(?:bearer\s+)?)[^\s,;\"']+"
+    r"|\b(?:pst|cfg|ai)_[\w-]{6,}|://[^/\s:@]+:[^@\s/]+@"
+)
+
+
+def redact(text: str, snapshot=None) -> str:
+    if not text:
+        return text
+    if snapshot:
+        values = {
+            str(value)
+            for name, value in snapshot.entries
+            if (isinstance(value, str) and len(value) >= 4)
+            or re.search(r"(?i)token|password|secret|key", name)
+        }
+        for value in sorted(values, key=len, reverse=True):
+            if value:
+                text = text.replace(value, "*" * len(value))
+    return _CREDENTIAL.sub(lambda m: "*" * len(m[0]), text)
+
+
+def sanitize(outcome: ExecutionOutcome, snapshot=None) -> ExecutionOutcome:
+    # Mask across chunk boundaries without changing sequence or stream.
+    logs = outcome.logs
+    if logs:
+        content = "".join(c.content for c in logs)
+        cleaned = redact(content, snapshot)
+        if cleaned != content:
+            offset = 0
+            chunks = []
+            for chunk in logs:
+                end = offset + len(chunk.content)
+                chunks.append(replace(chunk, content=cleaned[offset:end]))
+                offset = end
+            logs = tuple(chunks)
+    detail = redact(outcome.traceback or "", snapshot)
+    return replace(
+        outcome,
+        logs=logs,
+        log_bytes=sum(len(c.content.encode("utf-8", "replace")) for c in logs),
+        error_message=error_summary(redact(outcome.error_message or "", snapshot)),
+        traceback=detail.encode("utf-8", "replace")[:16384].decode("utf-8", "ignore")
+        or None,
+    )
+
+
+def error_summary(message: str | None) -> str | None:
+    if not message:
+        return None
+    lines = redact(message.replace("\x00", "")).splitlines()
+    return lines[0][:512].encode("utf-8", "replace").decode() if lines else None
+
+
+def trace_metadata(calls: list[dict] | None) -> list[dict] | None:
+    if not calls:
+        return None
+    return [
+        {
+            k: v
+            for k, v in call.items()
+            if k not in ("logs", "logs_truncated", "log_bytes")
+        }
+        for call in calls
+    ]

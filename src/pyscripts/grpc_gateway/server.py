@@ -10,8 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from pyscripts.api_tokens import bearer_token, hash_api_token
 from pyscripts.config import Settings
+from pyscripts.contracts.task_api import STATUS_METHOD
 from pyscripts.db import session_scope
 from pyscripts.grpc_gateway.registry import GrpcRoute, GrpcRouteRegistry
+from pyscripts.grpc_gateway.tasks import dispatch_task
 from pyscripts.models import InvocationStatus
 from pyscripts.repository import PlatformRepository
 from pyscripts.runtime.directory import PoolOverloadedError, ProfilePoolScheduler
@@ -26,14 +28,21 @@ GrpcDispatch = Callable[[GrpcRoute, bytes, grpc.aio.ServicerContext], Awaitable[
 class DynamicGrpcHandler(grpc.GenericRpcHandler):
     """One permanent handler that resolves native business RPC method paths."""
 
-    def __init__(self, registry: GrpcRouteRegistry, dispatch: GrpcDispatch):
+    def __init__(self, registry: GrpcRouteRegistry, dispatch: GrpcDispatch, tasks=None):
+        self._tasks = tasks
         self._registry = registry
         self._dispatch = dispatch
 
     def service(
         self, handler_call_details: grpc.HandlerCallDetails
     ) -> grpc.RpcMethodHandler | None:
-        route = self._registry.resolve(handler_call_details.method)
+        path = handler_call_details.method
+        task_route = self._registry.task_routes.get(path)
+        if self._tasks and (path == STATUS_METHOD or task_route):
+            async def run_task(payload, context):
+                return await dispatch_task(self._tasks, path, task_route, payload, context)
+            return grpc.unary_unary_rpc_method_handler(run_task)
+        route = self._registry.resolve(path)
         if route is None:
             return None
 
@@ -147,6 +156,7 @@ class GrpcInvocationDispatcher:
             ):
                 context.set_trailing_metadata(
                     (
+                        ("pyscripts-task-id", str(request_id)),
                         ("pyscripts-request-id", str(request_id)),
                         ("pyscripts-revision", target.revision),
                         ("pyscripts-status", "FAILED"),
@@ -167,6 +177,7 @@ class GrpcInvocationDispatcher:
         )
         context.set_trailing_metadata(
             (
+                ("pyscripts-task-id", str(request_id)),
                 ("pyscripts-request-id", str(request_id)),
                 ("pyscripts-revision", target.revision),
                 ("pyscripts-status", "SUCCEEDED"),
@@ -193,11 +204,6 @@ class GrpcInvocationDispatcher:
                 request_id,
                 status,
                 error_text,
-                logs=outcome.logs if outcome is not None else (),
-                log_bytes=outcome.log_bytes if outcome is not None else 0,
-                logs_truncated=(
-                    outcome.logs_truncated if outcome is not None else False
-                ),
                 service_calls=outcome.service_calls if outcome is not None else None,
             )
 
@@ -208,6 +214,7 @@ class GrpcGateway:
         settings: Settings,
         registry: GrpcRouteRegistry,
         dispatcher: GrpcInvocationDispatcher,
+        tasks=None,
     ):
         self._settings = settings
         self._server = grpc.aio.server(
@@ -219,7 +226,7 @@ class GrpcGateway:
                 ("grpc.max_send_message_length", settings.grpc_max_send_message_bytes),
             )
         )
-        self._handler = DynamicGrpcHandler(registry, dispatcher)
+        self._handler = DynamicGrpcHandler(registry, dispatcher, tasks)
         self._server.add_generic_rpc_handlers((self._handler,))
         self.bound_port: int | None = None
 
